@@ -1265,9 +1265,19 @@ def build_queue_and_get_candidates(
     shorts_rows_for_output_df: List[Dict[str, str]] = []
     discovered_cursor_updates: Dict[str, str] = {}
     now_iso = _now_iso()
+    filter_totals = dict.fromkeys(("fetched", "new", "cursor_filtered", "already_done", "in_queue", "invalid"), 0)
+
+    def log_filter_reasons(cid, reasons):
+        for reason, count in reasons.items():
+            filter_totals[reason] += count
+        logger.info(
+            "channel_crawl:   filter_reasons cid=%s fetched=%d new=%d cursor_filtered=%d already_done=%d in_queue=%d invalid=%d",
+            cid, *reasons.values(),
+        )
 
     for idx, ch in enumerate(channels, start=1):
         cid = str(ch.get("channel_id") or "").strip()
+        filter_reasons = dict.fromkeys(filter_totals, 0)
         ch_name = (ch.get("channel_name") or "").strip() or "(no_name)"
         ch_usage = (ch.get("usage_channel") or "").strip()
         ch_url = (ch.get("channel_url") or "").strip()
@@ -1295,6 +1305,7 @@ def build_queue_and_get_candidates(
                     "channel_url": ch_url,
                     "reason": "channel_id_unresolved",
                 })
+            log_filter_reasons(cid, filter_reasons)
             continue
 
         channel_empty_backfill = (
@@ -1310,6 +1321,7 @@ def build_queue_and_get_candidates(
                 discovery_report["channels_failed"].append(cid)
                 discovery_report["cursor_blocked_channels"].append(cid)
                 _add_channel_unresolved(discovery_report)
+            log_filter_reasons(cid, filter_reasons)
             continue
 
         cursor_dt = _parse_iso_date(last_discovered_s) if last_discovered_s else None
@@ -1321,6 +1333,7 @@ def build_queue_and_get_candidates(
                 discovery_report["channels_failed"].append(cid)
                 discovery_report["cursor_blocked_channels"].append(cid)
                 _add_channel_unresolved(discovery_report)
+            log_filter_reasons(cid, filter_reasons)
             continue
         uploads_id = ch.get("uploads_playlist_id") or None
         if uploads_id and not _is_valid_uploads_playlist_id(uploads_id):
@@ -1375,6 +1388,7 @@ def build_queue_and_get_candidates(
         if uploads_id_returned:
             ch["uploads_playlist_id"] = uploads_id_returned
         logger.info("channel_crawl:   fetched %d videos from API for cid=%s", len(entries), cid)
+        filter_reasons["fetched"] = len(entries)
         if not ch.get("channel_name") and feed_title:
             ch["channel_name"] = feed_title
             ch_name = feed_title
@@ -1399,6 +1413,7 @@ def build_queue_and_get_candidates(
             )
             if not isinstance(e, dict):
                 channel_cursor_safe = False
+                filter_reasons["invalid"] += 1
                 continue
             if vid and vid in seen_discovery_ids:
                 coverage_ledger.add_anomaly(
@@ -1408,12 +1423,14 @@ def build_queue_and_get_candidates(
                 seen_discovery_ids.add(vid)
             if not VIDEO_ID_PATTERN.fullmatch(vid):
                 channel_cursor_safe = False
+                filter_reasons["invalid"] += 1
                 continue
 
             pub_s = e.get("published_at") or ""
             pub_dt = _parse_iso_date(pub_s) if pub_s else None
             if not pub_dt:
                 channel_cursor_safe = False
+                filter_reasons["invalid"] += 1
                 coverage_ledger.add_anomaly(coverage_item_id, "malformed_discovery_published_at")
                 if coverage_ledger._item(coverage_item_id)["classification"] is None:
                     coverage_ledger.classify(
@@ -1447,6 +1464,7 @@ def build_queue_and_get_candidates(
                         )
                         continue
             elif not channel_empty_backfill and cursor_dt and pub_dt <= cursor_dt:
+                filter_reasons["cursor_filtered"] += 1
                 queue_records = coverage_ledger._items_by_video_id.get(vid, ())
                 prior_queue_classification = next((
                     item for item in queue_records
@@ -1490,6 +1508,7 @@ def build_queue_and_get_candidates(
                 )
                 retry_live_replay = output_status_by_vid.get(vid, "") == LIVE_SCHEDULED_STATUS
                 if not retry_unpublished and not retry_live_replay:
+                    filter_reasons["already_done"] += 1
                     if vid not in queue_video_ids:
                         status = str(output_status_by_vid.get(vid, "") or "").strip()
                         classification = _coverage_classification_for_status(
@@ -1502,10 +1521,15 @@ def build_queue_and_get_candidates(
                             channel_cursor_safe = False
                     continue
             if vid in queue_video_ids:
+                filter_reasons["in_queue"] += 1
                 continue
             if coverage_ledger._item(coverage_item_id)["anomaly"]:
+                filter_reasons["invalid"] += 1
                 continue
             filtered_entries.append(e)
+            filter_reasons["new"] += 1
+
+        log_filter_reasons(cid, filter_reasons)
 
         if not channel_cursor_safe and discovery_report is not None:
             blocked = discovery_report.setdefault("cursor_blocked_channels", [])
@@ -1612,6 +1636,10 @@ def build_queue_and_get_candidates(
             cid,
         )
 
+    logger.info(
+        "channel_crawl: filter_reasons_total fetched=%d new=%d cursor_filtered=%d already_done=%d in_queue=%d invalid=%d",
+        *filter_totals.values(),
+    )
     if discovered_rows:
         add_df = pd.DataFrame(discovered_rows)
         queue_df = pd.concat([queue_df, add_df], ignore_index=True)
