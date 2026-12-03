@@ -3007,21 +3007,7 @@ def process_videos(config: dict):
             logger.warning(f"Failed to update channel_df: {e}")
 
     if successful > 0:
-        try:
-            from scripts.build_daily_digest import build_digest
-
-            today = datetime.now().strftime("%Y-%m-%d")
-            wp = (config.get("WORK_PATH") or "").strip()
-            build_digest(
-                config["OUTPUT_MD_PATH"],
-                wp,
-                data_root,
-                today,
-            )
-            logger.info("Daily digest updated: digest/%s.md", today.replace("-", "_"))
-        except Exception as de:
-            logger.warning("Daily digest build failed (non-fatal): %s", de)
-
+        # SUE-2706: local digest retired (owner decision 12-03); consumer reads Drive sources.
         try:
             from scripts.drive_yt_summary.publish import flush_staging
             from scripts.drive_yt_summary.sync import run_sync_safe

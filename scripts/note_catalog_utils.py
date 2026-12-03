@@ -62,10 +62,10 @@ def resolve_paths(
     base = os.path.abspath(base)
     work = (work_path or os.getenv("WORK_PATH", "")).strip() or None
     data_root = resolve_data_root(base, work)
-    md = (md_path or os.getenv("OUTPUT_MD_PATH", "")).strip() or DEFAULT_MD_PATH
+    md = (md_path or os.getenv("OUTPUT_MD_PATH", "")).strip() or DEFAULT_MD_PATH or os.path.join(base, "output_md")
     if not md:
         raise ValueError(
-            "OUTPUT_MD_PATH must be set in .env (Markdown output directory)"
+            "Set the OUTPUT_MD_PATH env var; for the Linux service set it in ~/.config/p03/p03.env"
         )
     md = os.path.abspath(md)
     return base, work or "", data_root, md
