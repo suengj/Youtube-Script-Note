@@ -67,6 +67,13 @@ class DriveApiSink:
         self.summary_folder_id = summary_folder_id
         self._transcripts_id = None
 
+    def download_bytes(self, file_id) -> bytes:
+        """Download a Drive file by ID."""
+        payload = self._drive.files().get_media(fileId=file_id).execute()
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        return bytes(payload)
+
     @property
     def manifest_file_id(self):
         return (os.getenv(MANIFEST_FILE_ID_ENV) or "").strip() or MANIFEST_FILE_ID
