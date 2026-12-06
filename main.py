@@ -3049,19 +3049,19 @@ def process_videos(config: dict):
                     sum(1 for r in retried if r.drive_ok),
                     len(retried),
                 )
-            drive_result = run_sync_safe()
-            if drive_result.errors:
-                logger.warning(
-                    "Drive YT_summary sync failed (non-fatal): %s",
-                    "; ".join(drive_result.error_messages) or drive_result.as_dict(),
-                )
-            else:
-                logger.info(
-                    "Drive YT_summary sync OK: created=%s updated=%s skipped=%s",
-                    drive_result.created,
-                    drive_result.updated,
-                    drive_result.skipped,
-                )
+            from scripts.drive_yt_summary.api_sync import run_post_batch_drive_sync
+
+            def _new_drive_api_sink():
+                from drive_api_sink import DriveApiSink
+                return DriveApiSink()
+
+            run_post_batch_drive_sync(
+                os.getenv("P03_DRIVE_BACKEND", "api" if sys.platform.startswith("linux") else "desktop").strip().lower(),
+                config.get("_JEV_DRIVE_UPLOADS", []),
+                lambda: config.get("DRIVE_API_SINK") or _new_drive_api_sink(),
+                run_sync_safe,
+                logger,
+            )
         except Exception as ds:
             logger.warning("Drive YT_summary sync failed (non-fatal): %s", ds)
 
