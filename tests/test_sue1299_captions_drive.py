@@ -28,6 +28,8 @@ class _FakeDrive:
         import hashlib
         self.items = {}
         self.n = 1
+        self.items["transcripts-folder"] = {"id": "transcripts-folder", "name": "transcripts",
+            "mimeType": "application/vnd.google-apps.folder", "parents": [SUMMARY_FOLDER_ID]}
         self.update_calls = []
         self.mismatch = mismatch
         self.mismatch_name = mismatch_name
@@ -52,7 +54,7 @@ class _FakeDrive:
             self.n += 1; fid = str(self.n)
             data = getattr(media_body, "data", b"")
             bad = self.mismatch or body.get("name") == self.mismatch_name
-            self.items[fid] = {**body, "id": fid, "size": str(len(data)), "md5Checksum": "bad" if bad else __import__("hashlib").md5(data).hexdigest(), "data": data}
+            self.items[fid] = {**body, "mimeType": body.get("mimeType") or getattr(media_body, "mimetype", ""), "id": fid, "size": str(len(data)), "md5Checksum": "bad" if bad else __import__("hashlib").md5(data).hexdigest(), "data": data}
             if body.get("mimeType") == "application/vnd.google-apps.folder": self.items[fid]["size"] = "0"
             return {"id": fid}
         return _Request(run)
@@ -88,7 +90,9 @@ def _install_fake_media(set_module=None):
     google = types.ModuleType("googleapiclient")
     http = types.ModuleType("googleapiclient.http")
     class Media:
-        def __init__(self, stream, **kwargs): self.data = stream.read()
+        def __init__(self, stream, **kwargs):
+            self.data = stream.read()
+            self.mimetype = kwargs.get("mimetype")
     http.MediaIoBaseUpload = Media
     set_module = set_module or sys.modules.__setitem__
     set_module("googleapiclient", google)

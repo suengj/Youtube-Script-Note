@@ -38,6 +38,13 @@ class DriveUploadError(RuntimeError):
     pass
 
 
+def _valid_listing_page(response):
+    return (isinstance(response, dict) and isinstance(response.get("files"), list) and
+            ("incompleteSearch" not in response or response["incompleteSearch"] is False) and
+            ("nextPageToken" not in response or
+             (isinstance(response["nextPageToken"], str) and bool(response["nextPageToken"]))))
+
+
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -63,12 +70,15 @@ class DriveApiSink:
 
     def __init__(self, service=None, *, source_folder_id=SOURCE_FOLDER_ID, summary_folder_id=SUMMARY_FOLDER_ID,
                  binding=None, root_parent_id=None):
-        self._drive = service or self._build_service()
         self.source_folder_id = source_folder_id
         self.summary_folder_id = summary_folder_id
         self._transcripts_id = None
+        export_present = "P03_BINDING_EXPORT" in os.environ
+        parent_present = "P03_BINDING_ROOT_PARENT_ID" in os.environ
         binding_path = (os.getenv("P03_BINDING_EXPORT") or "").strip()
-        if binding is not None and binding_path:
+        if (export_present and not binding_path) or (parent_present and not export_present):
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: incomplete locator configuration")
+        if binding is not None and (export_present or parent_present):
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: conflicting locator inputs")
         if binding_path:
             try:
@@ -84,14 +94,20 @@ class DriveApiSink:
                 if len(data) > 16384:
                     raise ValueError("locator too large")
                 binding = json.loads(data, object_pairs_hook=unique_object)
+                if not isinstance(binding, dict):
+                    raise ValueError("locator is not an object")
             except (OSError, ValueError, UnicodeError, RecursionError) as exc:
                 raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: cannot read locator") from exc
             root_parent_id = (os.getenv("P03_BINDING_ROOT_PARENT_ID") or "").strip()
+        if binding is None and root_parent_id is not None:
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: parent without locator")
         self._binding = binding
         if binding is not None:
-            self._verify_binding(binding, root_parent_id)
+            self._verify_binding(binding, root_parent_id, service)
+        else:
+            self._drive = service or self._build_service()
 
-    def _verify_binding(self, binding, root_parent_id):
+    def _verify_binding(self, binding, root_parent_id, service):
         """Verify an operator-injected locator without expanding existing writer authority."""
         keys = {"version", "binding_id", "root_id", "source_id", "transcripts_id", "manifest_id", "index_id"}
         if (not isinstance(binding, dict) or set(binding) != keys or
@@ -104,6 +120,7 @@ class DriveApiSink:
                 binding["root_id"] != self.summary_folder_id or binding["source_id"] != self.source_folder_id or
                 binding["manifest_id"] != self.manifest_file_id):
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: locator or authorization mismatch")
+        self._drive = service or self._build_service()
         folder = "application/vnd.google-apps.folder"
         specs = (("root_id", "YT_summary", root_parent_id, folder),
                  ("source_id", "source", binding["root_id"], folder),
@@ -426,6 +443,7 @@ class DriveApiSink:
             files = self._drive.files()
             matches = []
             page_token = None
+            seen_tokens = set()
             while True:
                 kwargs = {
                     "q": f"'{self.summary_folder_id}' in parents and name='{INVENTORY_FILE_NAME}' and trashed=false",
@@ -436,16 +454,19 @@ class DriveApiSink:
                 if page_token:
                     kwargs["pageToken"] = page_token
                 response = files.list(**kwargs).execute()
-                if response.get("incompleteSearch") is True:
-                    raise DriveUploadError("incomplete inventory evidence search")
-                matches.extend(
-                    item for item in response.get("files", [])
-                    if item.get("name") == INVENTORY_FILE_NAME and
-                    self.summary_folder_id in item.get("parents", [])
-                )
+                if not _valid_listing_page(response):
+                    raise DriveUploadError("invalid inventory evidence search")
+                for item in response["files"]:
+                    if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"] or
+                            item.get("name") != INVENTORY_FILE_NAME or item.get("parents") != [self.summary_folder_id]):
+                        raise DriveUploadError("invalid inventory evidence identity")
+                    matches.append(item)
                 page_token = response.get("nextPageToken")
                 if not page_token:
                     break
+                if not isinstance(page_token, str) or page_token in seen_tokens:
+                    raise DriveUploadError("invalid inventory evidence page")
+                seen_tokens.add(page_token)
         except Exception as exc:
             raise DriveUploadError(f"inventory evidence search failed: {type(exc).__name__}") from exc
         if len(matches) > 1:
@@ -563,24 +584,26 @@ class DriveApiSink:
         items, token, seen_tokens = [], None, set()
         while True:
             args = dict(q=f"'{parent}' in parents and {predicate} and trashed=false", spaces="drive", pageSize=1000,
-                        fields="incompleteSearch,nextPageToken,files(id,name,parents,appProperties)",
+                        fields="incompleteSearch,nextPageToken,files(id,name,mimeType,parents,appProperties)",
                         supportsAllDrives=True, includeItemsFromAllDrives=True)
             if token:
                 args["pageToken"] = token
             response = self._drive.files().list(**args).execute()
-            if (not isinstance(response, dict) or response.get("incompleteSearch") is True or
-                    not isinstance(response.get("files"), list)):
+            if not _valid_listing_page(response):
                 raise DriveUploadError("invalid or incomplete Drive child listing")
             for item in response["files"]:
-                if (not isinstance(item, dict) or not item.get("id") or
-                        parent not in item.get("parents", [])):
+                if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"] or
+                        not isinstance(item.get("name"), str) or not isinstance(item.get("mimeType"), str) or
+                        not isinstance(item.get("parents"), list) or
+                        parent not in item["parents"] or
+                        ("appProperties" in item and not isinstance(item["appProperties"], dict))):
                     raise DriveUploadError("invalid Drive child identity or parent")
                 items.append(item)
             token = response.get("nextPageToken")
             if not token:
                 return items
-            if token in seen_tokens:
-                raise DriveUploadError("repeated Drive page token")
+            if not isinstance(token, str) or token in seen_tokens:
+                raise DriveUploadError("invalid or repeated Drive page token")
             seen_tokens.add(token)
 
     def _find(self, parent: str, name: str, video_id: str, kind: str, input_revision: str = ""):
@@ -594,14 +617,15 @@ class DriveApiSink:
         if len(identity) > 1 or len(named) > 1:
             raise DriveUploadError("ambiguous Drive artifact identity or name")
         if identity:
+            expected_mime = {"summary": "text/markdown", "transcript": "text/markdown", "metadata": "application/json"}.get(kind)
+            if (not expected_mime or identity[0].get("mimeType") != expected_mime or
+                    identity[0].get("parents") != [parent]):
+                raise DriveUploadError("existing artifact MIME or parent mismatch")
             if named and named[0].get("id") != identity[0].get("id"):
                 raise DriveUploadError("Drive artifact name collides with another identity")
             return identity[0]
         if named:
-            props = named[0].get("appProperties") or {}
-            if props.get("p03_video_id") or props.get("p03_kind") or video_id not in name:
-                raise DriveUploadError("Drive artifact name belongs to another identity")
-            return named[0]  # legacy same-name artifact, before appProperties
+            raise DriveUploadError("unverified same-name legacy artifact requires reconciliation")
         return None
 
     def _upload(self, parent: str, name: str, data: bytes, video_id: str, kind: str, mime: str, input_revision: str):
@@ -609,27 +633,55 @@ class DriveApiSink:
         body = {"name": name, "appProperties": {"p03_video_id": video_id, "p03_kind": kind, "p03_input_revision": input_revision}}
         files = self._drive.files()
         last_error = None
+        uncertain_create = False
         for attempt in range(3):
             # Re-query each attempt so an uncertain create response becomes an update.
             # Identity ambiguity must fail immediately, before any write.
             existing = self._find(parent, name, video_id, kind)
+            if uncertain_create and not existing:
+                raise DriveUploadError("uncertain create not rediscovered; refusing another create")
             try:
+                if existing:
+                    current = files.get(fileId=existing["id"], fields="id,name,mimeType,parents,size,md5Checksum,appProperties",
+                                        supportsAllDrives=True).execute()
+                    props = current.get("appProperties") if isinstance(current, dict) else None
+                    if (not isinstance(current, dict) or current.get("id") != existing["id"] or
+                            current.get("parents") != [parent] or current.get("name") != existing.get("name") or
+                            current.get("mimeType") != mime or not isinstance(props, dict) or
+                            not re.fullmatch(r"[0-9]+", str(current.get("size", ""))) or
+                            not re.fullmatch(r"[0-9a-f]{32}", str(current.get("md5Checksum", ""))) or
+                            props.get("p03_video_id") != video_id or props.get("p03_kind") != kind):
+                        raise DriveUploadError("existing artifact identity verification failed")
+                    if (current.get("name") == name and props.get("p03_input_revision") == input_revision and
+                            str(current.get("size")) == str(len(data)) and
+                            current.get("md5Checksum") == hashlib.md5(data).hexdigest()):
+                        old = files.get_media(fileId=existing["id"]).execute()
+                        if isinstance(old, bytes) and old == data:
+                            return current
                 media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime, resumable=False)
                 if existing:
                     fid = existing["id"]
-                    files.update(fileId=fid, body=body, media_body=media, fields="id", supportsAllDrives=True).execute()
+                    returned = files.update(fileId=fid, body=body, media_body=media, fields="id", supportsAllDrives=True).execute()
+                    if not isinstance(returned, dict) or returned.get("id") != fid:
+                        raise DriveUploadError("Drive update returned incorrect ID")
                 else:
                     create_body = {**body, "parents": [parent]}
+                    uncertain_create = True
                     fid = files.create(body=create_body, media_body=media, fields="id", supportsAllDrives=True).execute()["id"]
-                meta = files.get(fileId=fid, fields="id,name,parents,size,md5Checksum,appProperties,headRevisionId", supportsAllDrives=True).execute()
+                meta = files.get(fileId=fid, fields="id,name,mimeType,parents,size,md5Checksum,appProperties,headRevisionId", supportsAllDrives=True).execute()
                 expected_md5 = hashlib.md5(data).hexdigest()
-                if (fid != meta.get("id") or name != meta.get("name") or parent not in meta.get("parents", []) or
+                if (fid != meta.get("id") or name != meta.get("name") or meta.get("parents") != [parent] or meta.get("mimeType") != mime or
                         int(meta.get("size", -1)) != len(data) or meta.get("md5Checksum") != expected_md5 or
                         meta.get("appProperties", {}).get("p03_video_id") != video_id or
                         meta.get("appProperties", {}).get("p03_kind") != kind or
                         meta.get("appProperties", {}).get("p03_input_revision") != input_revision):
                     raise DriveUploadError(f"Drive readback verification failed for {kind}")
+                readback = files.get_media(fileId=fid).execute()
+                if not isinstance(readback, bytes) or readback != data:
+                    raise DriveUploadError(f"Drive byte readback verification failed for {kind}")
                 return meta
+            except DriveUploadError:
+                raise
             except Exception as exc:
                 last_error = exc
                 if attempt < 2:
@@ -642,45 +694,49 @@ class DriveApiSink:
         if self._transcripts_id and self._binding is None:
             return self._transcripts_id
         files = self._drive.files()
-        resp = files.list(q=f"'{self.summary_folder_id}' in parents and name='transcripts' and mimeType='application/vnd.google-apps.folder' and trashed=false",
+        resp = files.list(q=f"'{self.summary_folder_id}' in parents and name='transcripts' and trashed=false",
             pageSize=100, fields="incompleteSearch,nextPageToken,files(id,name,mimeType,parents)", supportsAllDrives=True,
             includeItemsFromAllDrives=True).execute()
-        folders = resp.get("files", [])
-        if resp.get("incompleteSearch") is True or resp.get("nextPageToken") or len(folders) > 1:
+        if not _valid_listing_page(resp):
+            raise DriveUploadError("invalid transcripts folder listing")
+        folders = resp["files"]
+        if resp.get("nextPageToken") or len(folders) > 1:
             raise DriveUploadError("ambiguous transcripts folders")
         if folders:
             folder = folders[0]
-            if (not folder.get("id") or folder.get("name") != "transcripts" or
+            if (not isinstance(folder, dict) or not isinstance(folder.get("id"), str) or not folder["id"] or folder.get("name") != "transcripts" or
                     folder.get("mimeType") != "application/vnd.google-apps.folder" or
-                    self.summary_folder_id not in folder.get("parents", [])):
+                    folder.get("parents") != [self.summary_folder_id]):
                 raise DriveUploadError("transcripts folder identity or parent verification failed")
             if self._binding is not None and folder["id"] != self._binding["transcripts_id"]:
                 raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: transcripts ID mismatch")
             self._transcripts_id = folder["id"]
         else:
-            if self._binding is not None:
-                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: bound transcripts missing")
-            result = files.create(body={"name":"transcripts", "mimeType":"application/vnd.google-apps.folder", "parents":[self.summary_folder_id]}, fields="id", supportsAllDrives=True).execute()
-            self._transcripts_id = result["id"]
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: bound transcripts missing" if self._binding is not None
+                                   else "transcripts folder missing; provision separately before upload")
         return self._transcripts_id
 
     def _state_backup_folder(self):
         """Find or create the dedicated state-backup folder under YT_summary."""
         files = self._drive.files()
         resp = files.list(
-            q=f"'{self.summary_folder_id}' in parents and name='state-backup' and mimeType='application/vnd.google-apps.folder' and trashed=false",
+            q=f"'{self.summary_folder_id}' in parents and name='state-backup' and trashed=false",
             pageSize=100, fields="incompleteSearch,nextPageToken,files(id,name,mimeType,parents)", supportsAllDrives=True,
             includeItemsFromAllDrives=True,
         ).execute()
-        matches = [f for f in resp.get("files", []) if f.get("name") == "state-backup" and
+        if (not _valid_listing_page(resp) or any(not isinstance(f, dict) for f in resp["files"])):
+            raise DriveUploadError("invalid state-backup folder listing")
+        matches = [f for f in resp["files"] if f.get("name") == "state-backup" and
                    f.get("mimeType") == "application/vnd.google-apps.folder" and
-                   self.summary_folder_id in f.get("parents", [])]
+                   f.get("parents") == [self.summary_folder_id]]
         if (len(matches) != len(resp.get("files", [])) or len(matches) > 1 or
-                any(not f.get("id") for f in matches) or resp.get("nextPageToken") or
+                any(not isinstance(f.get("id"), str) or not f["id"] for f in matches) or resp.get("nextPageToken") or
                 resp.get("incompleteSearch") is True):
             raise DriveUploadError("ambiguous or invalid state-backup folders")
         if matches:
             return matches[0]["id"]
+        if self._binding is not None:
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: bound state-backup folder missing")
         return files.create(body={"name": "state-backup", "mimeType": "application/vnd.google-apps.folder",
                                  "parents": [self.summary_folder_id]}, fields="id", supportsAllDrives=True).execute()["id"]
 
@@ -710,17 +766,28 @@ class DriveApiSink:
         files = self._drive.files()
         listed = []
         page_token = None
+        seen_tokens = set()
         while True:
             kwargs = {"q": f"'{parent}' in parents and trashed=false", "pageSize": 1000,
-                "fields": "nextPageToken,files(id,name,parents,appProperties,createdTime)", "supportsAllDrives": True,
+                "fields": "incompleteSearch,nextPageToken,files(id,name,parents,appProperties,createdTime)", "supportsAllDrives": True,
                 "includeItemsFromAllDrives": True}
             if page_token:
                 kwargs["pageToken"] = page_token
             resp = files.list(**kwargs).execute()
-            listed.extend(resp.get("files", []))
+            if not _valid_listing_page(resp):
+                raise DriveUploadError("invalid state backup listing")
+            for item in resp["files"]:
+                if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"] or
+                        not isinstance(item.get("name"), str) or item.get("parents") != [parent] or
+                        ("appProperties" in item and not isinstance(item["appProperties"], dict))):
+                    raise DriveUploadError("invalid state backup identity")
+                listed.append(item)
             page_token = resp.get("nextPageToken")
             if not page_token:
                 break
+            if page_token in seen_tokens:
+                raise DriveUploadError("repeated state backup page")
+            seen_tokens.add(page_token)
         owned = [f for f in listed if f.get("appProperties", {}).get("p03_kind") == "state_backup"
                  and parent in f.get("parents", []) and re.fullmatch(r"p03-state-\d{8}T\d{6}Z\.tar\.gz", str(f.get("name", "")))]
         owned.sort(key=lambda f: (f.get("name", ""), f.get("createdTime", "")), reverse=True)
@@ -749,11 +816,26 @@ class DriveApiSink:
         input_revision = _sha(transcript)
         metadata.update({"video_id": video_id, "transcript_sha256": input_revision, "summary_sha256": _sha(summary), "uploaded_at": datetime.now(timezone.utc).isoformat()})
         transcripts_id = self._transcripts_folder()
-        summary_meta = self._upload(self.source_folder_id, summary_name, summary, video_id, "summary", "text/markdown", input_revision)
         transcript_name = stem + ".transcript.md"
-        transcript_meta = self._upload(transcripts_id, transcript_name, transcript, video_id, "transcript", "text/markdown", input_revision)
+        meta_name = stem + ".meta.json"
+        # Validate all three destinations before any artifact mutation.
+        self._find(self.source_folder_id, summary_name, video_id, "summary")
+        self._find(transcripts_id, transcript_name, video_id, "transcript")
+        prior_meta = self._find(transcripts_id, meta_name, video_id, "metadata")
+        if prior_meta and prior_meta.get("name") == meta_name:
+            try:
+                old_bytes = self.download_bytes(prior_meta["id"])
+                old_doc = json.loads(old_bytes)
+                if (isinstance(old_doc, dict) and isinstance(old_doc.get("uploaded_at"), str) and
+                        {k: v for k, v in old_doc.items() if k != "uploaded_at"} ==
+                        {k: v for k, v in metadata.items() if k != "uploaded_at"}):
+                    metadata["uploaded_at"] = old_doc["uploaded_at"]
+            except (ValueError, TypeError, UnicodeError):
+                pass
         meta_data = json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
-        meta_meta = self._upload(transcripts_id, stem + ".meta.json", meta_data, video_id, "metadata", "application/json", input_revision)
+        summary_meta = self._upload(self.source_folder_id, summary_name, summary, video_id, "summary", "text/markdown", input_revision)
+        transcript_meta = self._upload(transcripts_id, transcript_name, transcript, video_id, "transcript", "text/markdown", input_revision)
+        meta_meta = self._upload(transcripts_id, meta_name, meta_data, video_id, "metadata", "application/json", input_revision)
         manifest_change = self._merge_manifest_summary(
             summary_name=summary_name, summary=summary, video_id=video_id,
             drive_file_id=summary_meta["id"], recovered=False,

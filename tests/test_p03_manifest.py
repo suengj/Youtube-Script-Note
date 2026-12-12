@@ -34,8 +34,9 @@ class _Request:
 
 
 class _Media:
-    def __init__(self, stream, **_kwargs):
+    def __init__(self, stream, **kwargs):
         self.data = stream.read()
+        self.mimetype = kwargs.get("mimetype")
 
 
 def _install_fake_media(monkeypatch):
@@ -48,7 +49,8 @@ def _install_fake_media(monkeypatch):
 
 class _FakeDrive:
     def __init__(self, *, manifest=True, corrupt_manifest_readback=False, corrupt_inventory_readback=False):
-        self.items = {}
+        self.items = {"transcripts-folder": {"id": "transcripts-folder", "name": "transcripts",
+                      "mimeType": "application/vnd.google-apps.folder", "parents": [SUMMARY_FOLDER_ID]}}
         self.next_id = 10
         self.manifest_update_count = 0
         self.created_manifest_count = 0
@@ -100,7 +102,8 @@ class _FakeDrive:
             self.next_id += 1
             file_id = str(self.next_id)
             data = getattr(media_body, "data", b"") if media_body is not None else b""
-            item = {**body, "id": file_id, "data": data, "size": str(len(data)),
+            item = {**body, "mimeType": body.get("mimeType") or getattr(media_body, "mimetype", ""),
+                    "id": file_id, "data": data, "size": str(len(data)),
                     "md5Checksum": hashlib.md5(data).hexdigest(), "headRevisionId": "1"}
             self.items[file_id] = item
             if body.get("name") == "manifest.yaml":

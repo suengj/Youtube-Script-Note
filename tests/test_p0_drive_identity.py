@@ -22,7 +22,7 @@ class Drive:
 
 
 def child(fid, name, video='abcdefghijk', kind='summary', parent='source'):
-    return {'id': fid, 'name': name, 'parents': [parent],
+    return {'id': fid, 'name': name, 'mimeType': 'application/json' if kind == 'metadata' else 'text/markdown', 'parents': [parent],
             'appProperties': {'p03_video_id': video, 'p03_kind': kind}}
 
 
@@ -106,8 +106,8 @@ def test_bound_locator_checks_identity_and_parent():
         {'id': 'root', 'name': 'YT_summary', 'parents': ['pjt'], 'mimeType': folder},
         {'id': 'source', 'name': 'source', 'parents': ['root'], 'mimeType': folder},
         {'id': 'transcripts', 'name': 'transcripts', 'parents': ['root'], 'mimeType': folder},
-        {'id': 'manifest', 'name': 'manifest.yaml', 'parents': ['root']},
-        {'id': 'index', 'name': 'classification-index.json', 'parents': ['root']},
+        {'id': 'manifest', 'name': 'manifest.yaml', 'mimeType': 'text/yaml', 'parents': ['root']},
+        {'id': 'index', 'name': 'classification-index.json', 'mimeType': 'application/json', 'parents': ['root']},
     ]
     class BoundDrive:
         def files(self): return self
@@ -140,3 +140,137 @@ def test_mac_root_requires_explicit_unambiguous_path(tmp_path, monkeypatch):
         load_config(str(tmp_path), str(tmp_path), str(tmp_path), sync_root=str(b))
     monkeypatch.setenv('P03_DRIVE_SYNC_ROOT', 'relative')
     assert discover_yt_summary_root() is None
+
+
+@pytest.mark.parametrize('export,parent,contents', [
+    (None, 'parent', None), ('', None, None), ('  ', 'parent', None), ('FILE', 'parent', 'null'),
+])
+def test_incomplete_binding_configuration_refused_before_client(export, parent, contents, tmp_path, monkeypatch):
+    monkeypatch.delenv('P03_BINDING_EXPORT', raising=False)
+    monkeypatch.delenv('P03_BINDING_ROOT_PARENT_ID', raising=False)
+    if export == 'FILE':
+        file = tmp_path / 'binding.json'
+        file.write_text(contents)
+        export = str(file)
+    if export is not None:
+        monkeypatch.setenv('P03_BINDING_EXPORT', export)
+    if parent is not None:
+        monkeypatch.setenv('P03_BINDING_ROOT_PARENT_ID', parent)
+    monkeypatch.setattr(DriveApiSink, '_build_service', lambda: pytest.fail('client built before validation'))
+    with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED'):
+        DriveApiSink()
+
+
+@pytest.mark.parametrize('response', [{}, {'files': None}, {'files': [None]}, {'files': [], 'incompleteSearch': 'yes'}, {'files': [], 'incompleteSearch': 0}, {'files': [], 'nextPageToken': []}])
+def test_folder_list_invalid_never_creates(response):
+    for method in ('_transcripts_folder', '_state_backup_folder'):
+        sink = DriveApiSink(Drive({None: response}))
+        sink._binding = {'transcripts_id': 'expected'}
+        with pytest.raises(DriveUploadError):
+            getattr(sink, method)()
+
+
+def test_bound_missing_state_backup_refuses_create():
+    sink = DriveApiSink(Drive({None: {'files': []}}))
+    sink._binding = {'transcripts_id': 'expected'}
+    with pytest.raises(DriveUploadError, match='bound state-backup'):
+        sink._state_backup_folder()
+
+
+def test_same_name_untagged_legacy_refused():
+    legacy = child('legacy', 'wanted-abcdefghijk.md')
+    legacy.pop('appProperties')
+    with pytest.raises(DriveUploadError, match='legacy'):
+        DriveApiSink(Drive({None: {'files': [legacy]}}))._find('source', legacy['name'], 'abcdefghijk', 'summary')
+
+
+def _api_fixture(monkeypatch):
+    import sys
+    from test_sue1299_captions_drive import _FakeDrive, _install_fake_media
+    _install_fake_media(lambda key, value: monkeypatch.setitem(sys.modules, key, value))
+    monkeypatch.setattr('drive_api_sink.time.sleep', lambda _: None)
+    return _FakeDrive()
+
+
+def _upload_args():
+    return dict(summary_name='title_abcdefghijk.md', summary=b'summary', transcript=b'transcript',
+                metadata={'provider': 'fake'}, video_id='abcdefghijk')
+
+
+def test_identical_video_retry_does_not_update_or_change_metadata(monkeypatch):
+    drive = _api_fixture(monkeypatch)
+    sink = DriveApiSink(drive)
+    first = sink.upload_video(**_upload_args())
+    existing = dict(drive.items[first['metadata']['id']])
+    calls = []
+    orig = drive.update
+    def update(**kwargs):
+        calls.append(kwargs['fileId'])
+        return orig(**kwargs)
+    drive.update = update
+    second = sink.upload_video(**_upload_args())
+    assert not calls
+    assert second['summary']['id'] == first['summary']['id']
+    assert drive.items[first['metadata']['id']]['data'] == existing['data']
+
+
+def test_duplicate_transcript_refused_before_any_video_write(monkeypatch):
+    drive = _api_fixture(monkeypatch)
+    for fid in ('one', 'two'):
+        drive.items[fid] = child(fid, fid + '.md', kind='transcript', parent='transcripts-folder')
+    with pytest.raises(DriveUploadError, match='ambiguous'):
+        DriveApiSink(drive).upload_video(**_upload_args())
+    assert not any(x.get('appProperties', {}).get('p03_kind') == 'summary' for x in drive.items.values())
+
+
+def test_lost_create_with_stale_lookup_never_creates_twice(monkeypatch):
+    drive = _api_fixture(monkeypatch)
+    created = []
+    original_create, original_list = drive.create, drive.list
+    def create(**kwargs):
+        request = original_create(**kwargs)
+        def lost():
+            result = request.execute()
+            created.append(result['id'])
+            raise OSError('lost response')
+        return type('R', (), {'execute': lambda self: lost()})()
+    def stale(**kwargs):
+        if created:
+            return Request({'files': []})
+        return original_list(**kwargs)
+    drive.create, drive.list = create, stale
+    with pytest.raises(DriveUploadError, match='uncertain create'):
+        DriveApiSink(drive).upload_video(**_upload_args())
+    assert len(created) == 1
+
+
+def test_wrong_mime_and_update_returned_id_refused(monkeypatch):
+    drive = _api_fixture(monkeypatch)
+    sink = DriveApiSink(drive)
+    first = sink.upload_video(**_upload_args())
+    fid = first['summary']['id']
+    drive.items[fid]['mimeType'] = 'application/octet-stream'
+    with pytest.raises(DriveUploadError, match='MIME'):
+        sink.upload_video(**_upload_args())
+    drive.items[fid]['mimeType'] = 'text/markdown'
+    original = drive.update
+    def wrong(**kwargs):
+        request = original(**kwargs)
+        def update():
+            request.execute()
+            return {'id': 'wrong'}
+        return type('R', (), {'execute': lambda self: update()})()
+    drive.update = wrong
+    args = {**_upload_args(), 'summary': b'changed'}
+    with pytest.raises(DriveUploadError, match='incorrect ID'):
+        sink.upload_video(**args)
+
+
+def test_bound_backup_entry_refuses_missing_destination_before_writes(monkeypatch):
+    import p03_state_backup as backup
+    sink = DriveApiSink(Drive({None: {'files': []}}))
+    sink._binding = {'transcripts_id': 'expected'}
+    monkeypatch.setattr(backup, 'build_archive', lambda *_: ('unused.tar.gz', b'archive'))
+    monkeypatch.setattr(backup, 'validate_archive', lambda *_: None)
+    with pytest.raises(DriveUploadError, match='bound state-backup'):
+        backup.backup_state(sink, 'unused', 'unused')
