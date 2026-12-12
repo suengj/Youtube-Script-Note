@@ -61,11 +61,72 @@ def _manifest_retains_items(before_doc, after_doc):
 class DriveApiSink:
     """Uploads files idempotently and verifies Drive metadata before returning."""
 
-    def __init__(self, service=None, *, source_folder_id=SOURCE_FOLDER_ID, summary_folder_id=SUMMARY_FOLDER_ID):
+    def __init__(self, service=None, *, source_folder_id=SOURCE_FOLDER_ID, summary_folder_id=SUMMARY_FOLDER_ID,
+                 binding=None, root_parent_id=None):
         self._drive = service or self._build_service()
         self.source_folder_id = source_folder_id
         self.summary_folder_id = summary_folder_id
         self._transcripts_id = None
+        binding_path = (os.getenv("P03_BINDING_EXPORT") or "").strip()
+        if binding is not None and binding_path:
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: conflicting locator inputs")
+        if binding_path:
+            try:
+                def unique_object(pairs):
+                    result = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise ValueError("duplicate JSON key")
+                        result[key] = value
+                    return result
+                with open(binding_path, "rb") as stream:
+                    data = stream.read(16385)
+                if len(data) > 16384:
+                    raise ValueError("locator too large")
+                binding = json.loads(data, object_pairs_hook=unique_object)
+            except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: cannot read locator") from exc
+            root_parent_id = (os.getenv("P03_BINDING_ROOT_PARENT_ID") or "").strip()
+        self._binding = binding
+        if binding is not None:
+            self._verify_binding(binding, root_parent_id)
+
+    def _verify_binding(self, binding, root_parent_id):
+        """Verify an operator-injected locator without expanding existing writer authority."""
+        keys = {"version", "binding_id", "root_id", "source_id", "transcripts_id", "manifest_id", "index_id"}
+        if (not isinstance(binding, dict) or set(binding) != keys or
+                binding.get("version") != "p0-v1" or binding.get("binding_id") != "p03-sources"):
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: invalid locator")
+        ids = [binding[k] for k in ("root_id", "source_id", "transcripts_id", "manifest_id", "index_id")]
+        if (any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", v) for v in ids) or
+                len(set(ids)) != len(ids) or not isinstance(root_parent_id, str) or
+                not re.fullmatch(r"[A-Za-z0-9_-]+", root_parent_id) or root_parent_id in ids or
+                binding["root_id"] != self.summary_folder_id or binding["source_id"] != self.source_folder_id or
+                binding["manifest_id"] != self.manifest_file_id):
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: locator or authorization mismatch")
+        folder = "application/vnd.google-apps.folder"
+        specs = (("root_id", "YT_summary", root_parent_id, folder),
+                 ("source_id", "source", binding["root_id"], folder),
+                 ("transcripts_id", "transcripts", binding["root_id"], folder),
+                 ("manifest_id", "manifest.yaml", binding["root_id"], None),
+                 ("index_id", "classification-index.json", binding["root_id"], None))
+        try:
+            for key, name, parent, mime in specs:
+                item = self._drive.files().get(fileId=binding[key], fields="id,name,parents,mimeType,trashed",
+                                               supportsAllDrives=True).execute()
+                if (not isinstance(item, dict) or item.get("id") != binding[key] or item.get("name") != name or
+                        item.get("parents") != [parent] or item.get("trashed") is True or
+                        (mime and item.get("mimeType") != mime)):
+                    raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: metadata mismatch")
+                escaped = name.replace("'", "\\'")
+                matches = self._list_children(parent, f"name='{escaped}'")
+                matches = [entry for entry in matches if entry.get("name") == name]
+                if len(matches) != 1 or matches[0].get("id") != binding[key]:
+                    raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: duplicate or missing name")
+        except DriveUploadError:
+            raise
+        except Exception as exc:
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: metadata lookup failed") from exc
 
     def download_bytes(self, file_id) -> bytes:
         """Download a Drive file by ID."""
@@ -369,12 +430,14 @@ class DriveApiSink:
                 kwargs = {
                     "q": f"'{self.summary_folder_id}' in parents and name='{INVENTORY_FILE_NAME}' and trashed=false",
                     "spaces": "drive", "pageSize": 1000,
-                    "fields": "nextPageToken,files(id,name,mimeType,parents,md5Checksum,headRevisionId)",
+                    "fields": "incompleteSearch,nextPageToken,files(id,name,mimeType,parents,md5Checksum,headRevisionId)",
                     "supportsAllDrives": True, "includeItemsFromAllDrives": True,
                 }
                 if page_token:
                     kwargs["pageToken"] = page_token
                 response = files.list(**kwargs).execute()
+                if response.get("incompleteSearch") is True:
+                    raise DriveUploadError("incomplete inventory evidence search")
                 matches.extend(
                     item for item in response.get("files", [])
                     if item.get("name") == INVENTORY_FILE_NAME and
@@ -495,23 +558,51 @@ class DriveApiSink:
             raise DriveUploadError("Drive OAuth credentials are invalid")
         return build("drive", "v3", credentials=creds, cache_discovery=False)
 
+    def _list_children(self, parent: str, predicate: str):
+        """Read every direct child; an incomplete/ambiguous listing is not safe to write."""
+        items, token, seen_tokens = [], None, set()
+        while True:
+            args = dict(q=f"'{parent}' in parents and {predicate} and trashed=false", spaces="drive", pageSize=1000,
+                        fields="incompleteSearch,nextPageToken,files(id,name,parents,appProperties)",
+                        supportsAllDrives=True, includeItemsFromAllDrives=True)
+            if token:
+                args["pageToken"] = token
+            response = self._drive.files().list(**args).execute()
+            if (not isinstance(response, dict) or response.get("incompleteSearch") is True or
+                    not isinstance(response.get("files"), list)):
+                raise DriveUploadError("invalid or incomplete Drive child listing")
+            for item in response["files"]:
+                if (not isinstance(item, dict) or not item.get("id") or
+                        parent not in item.get("parents", [])):
+                    raise DriveUploadError("invalid Drive child identity or parent")
+                items.append(item)
+            token = response.get("nextPageToken")
+            if not token:
+                return items
+            if token in seen_tokens:
+                raise DriveUploadError("repeated Drive page token")
+            seen_tokens.add(token)
+
     def _find(self, parent: str, name: str, video_id: str, kind: str, input_revision: str = ""):
-        escaped = name.replace("'", "\\'")
-        q = f"'{parent}' in parents and name='{escaped}' and trashed=false"
-        resp = self._drive.files().list(q=q, spaces="drive", pageSize=100,
-            fields="files(id,name,parents,appProperties)", supportsAllDrives=True,
-            includeItemsFromAllDrives=True).execute()
-        matches = [f for f in resp.get("files", []) if f.get("appProperties", {}).get("p03_video_id") == video_id and f.get("appProperties", {}).get("p03_kind") == kind and (not input_revision or f.get("appProperties", {}).get("p03_input_revision") == input_revision)]
-        if not matches:
-            # Dedupe by canonical video identity even when a title change altered the filename.
-            all_resp = self._drive.files().list(q=f"'{parent}' in parents and trashed=false", spaces="drive", pageSize=1000,
-                fields="files(id,name,parents,appProperties)", supportsAllDrives=True,
-                includeItemsFromAllDrives=True).execute()
-            matches = [f for f in all_resp.get("files", []) if f.get("appProperties", {}).get("p03_video_id") == video_id and f.get("appProperties", {}).get("p03_kind") == kind]
-        if not matches:
-            # Migration bridge for same-name files created before appProperties existed.
-            matches = [f for f in resp.get("files", []) if f.get("name") == name and video_id in name]
-        return matches[0] if matches else None
+        escaped_name = name.replace("\\", "\\\\").replace("'", "\\'")
+        by_identity = self._list_children(parent, f"appProperties has {{ key='p03_video_id' and value='{video_id}' }}")
+        by_name = self._list_children(parent, f"name='{escaped_name}'")
+        identity = [f for f in by_identity if f.get("appProperties", {}).get("p03_video_id") == video_id
+                    and f.get("appProperties", {}).get("p03_kind") == kind]
+        named = [f for f in by_name if f.get("name") == name]
+        # A same-name object with another identity must never be overwritten or shadowed.
+        if len(identity) > 1 or len(named) > 1:
+            raise DriveUploadError("ambiguous Drive artifact identity or name")
+        if identity:
+            if named and named[0].get("id") != identity[0].get("id"):
+                raise DriveUploadError("Drive artifact name collides with another identity")
+            return identity[0]
+        if named:
+            props = named[0].get("appProperties") or {}
+            if props.get("p03_video_id") or props.get("p03_kind") or video_id not in name:
+                raise DriveUploadError("Drive artifact name belongs to another identity")
+            return named[0]  # legacy same-name artifact, before appProperties
+        return None
 
     def _upload(self, parent: str, name: str, data: bytes, video_id: str, kind: str, mime: str, input_revision: str):
         from googleapiclient.http import MediaIoBaseUpload
@@ -519,9 +610,10 @@ class DriveApiSink:
         files = self._drive.files()
         last_error = None
         for attempt in range(3):
+            # Re-query each attempt so an uncertain create response becomes an update.
+            # Identity ambiguity must fail immediately, before any write.
+            existing = self._find(parent, name, video_id, kind)
             try:
-                # Re-query each attempt so an uncertain create response becomes an update.
-                existing = self._find(parent, name, video_id, kind)
                 media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime, resumable=False)
                 if existing:
                     fid = existing["id"]
@@ -547,15 +639,27 @@ class DriveApiSink:
         raise DriveUploadError(f"Drive upload/readback failed for {kind}: {type(last_error).__name__}") from last_error
 
     def _transcripts_folder(self):
-        if self._transcripts_id:
+        if self._transcripts_id and self._binding is None:
             return self._transcripts_id
         files = self._drive.files()
         resp = files.list(q=f"'{self.summary_folder_id}' in parents and name='transcripts' and mimeType='application/vnd.google-apps.folder' and trashed=false",
-            fields="files(id,name)", supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
+            pageSize=100, fields="incompleteSearch,nextPageToken,files(id,name,mimeType,parents)", supportsAllDrives=True,
+            includeItemsFromAllDrives=True).execute()
         folders = resp.get("files", [])
+        if resp.get("incompleteSearch") is True or resp.get("nextPageToken") or len(folders) > 1:
+            raise DriveUploadError("ambiguous transcripts folders")
         if folders:
-            self._transcripts_id = folders[0]["id"]
+            folder = folders[0]
+            if (not folder.get("id") or folder.get("name") != "transcripts" or
+                    folder.get("mimeType") != "application/vnd.google-apps.folder" or
+                    self.summary_folder_id not in folder.get("parents", [])):
+                raise DriveUploadError("transcripts folder identity or parent verification failed")
+            if self._binding is not None and folder["id"] != self._binding["transcripts_id"]:
+                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: transcripts ID mismatch")
+            self._transcripts_id = folder["id"]
         else:
+            if self._binding is not None:
+                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: bound transcripts missing")
             result = files.create(body={"name":"transcripts", "mimeType":"application/vnd.google-apps.folder", "parents":[self.summary_folder_id]}, fields="id", supportsAllDrives=True).execute()
             self._transcripts_id = result["id"]
         return self._transcripts_id
@@ -565,12 +669,16 @@ class DriveApiSink:
         files = self._drive.files()
         resp = files.list(
             q=f"'{self.summary_folder_id}' in parents and name='state-backup' and mimeType='application/vnd.google-apps.folder' and trashed=false",
-            pageSize=100, fields="files(id,name,mimeType,parents)", supportsAllDrives=True,
+            pageSize=100, fields="incompleteSearch,nextPageToken,files(id,name,mimeType,parents)", supportsAllDrives=True,
             includeItemsFromAllDrives=True,
         ).execute()
         matches = [f for f in resp.get("files", []) if f.get("name") == "state-backup" and
                    f.get("mimeType") == "application/vnd.google-apps.folder" and
                    self.summary_folder_id in f.get("parents", [])]
+        if (len(matches) != len(resp.get("files", [])) or len(matches) > 1 or
+                any(not f.get("id") for f in matches) or resp.get("nextPageToken") or
+                resp.get("incompleteSearch") is True):
+            raise DriveUploadError("ambiguous or invalid state-backup folders")
         if matches:
             return matches[0]["id"]
         return files.create(body={"name": "state-backup", "mimeType": "application/vnd.google-apps.folder",
@@ -640,8 +748,8 @@ class DriveApiSink:
         metadata = dict(metadata)
         input_revision = _sha(transcript)
         metadata.update({"video_id": video_id, "transcript_sha256": input_revision, "summary_sha256": _sha(summary), "uploaded_at": datetime.now(timezone.utc).isoformat()})
-        summary_meta = self._upload(self.source_folder_id, summary_name, summary, video_id, "summary", "text/markdown", input_revision)
         transcripts_id = self._transcripts_folder()
+        summary_meta = self._upload(self.source_folder_id, summary_name, summary, video_id, "summary", "text/markdown", input_revision)
         transcript_name = stem + ".transcript.md"
         transcript_meta = self._upload(transcripts_id, transcript_name, transcript, video_id, "transcript", "text/markdown", input_revision)
         meta_data = json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
@@ -659,11 +767,10 @@ class DriveApiSink:
             raise DriveUploadError("invalid video identity or caption revision input")
         input_revision = _sha(transcript)
         try:
-            summaries = self._drive.files().list(q=f"'{self.source_folder_id}' in parents and trashed=false",
-                fields="files(id,name,appProperties)", supportsAllDrives=True, includeItemsFromAllDrives=True).execute().get("files", [])
+            predicate = f"appProperties has {{ key='p03_video_id' and value='{video_id}' }}"
+            summaries = self._list_children(self.source_folder_id, predicate)
             transcript_folder = self._transcripts_folder()
-            children = self._drive.files().list(q=f"'{transcript_folder}' in parents and trashed=false",
-                fields="files(id,name,appProperties)", supportsAllDrives=True, includeItemsFromAllDrives=True).execute().get("files", [])
+            children = self._list_children(transcript_folder, predicate)
         except Exception as exc:
             raise DriveUploadError(f"Drive dedupe lookup failed: {type(exc).__name__}") from exc
         all_files = summaries + children
@@ -674,7 +781,9 @@ class DriveApiSink:
             if (kind in {"summary", "transcript", "metadata"} and
                     props.get("p03_video_id") == video_id and
                     props.get("p03_input_revision") == input_revision):
-                matched.setdefault(kind, item)
+                if kind in matched:
+                    raise DriveUploadError("ambiguous existing artifact identity")
+                matched[kind] = item
         if set(matched) != {"summary", "transcript", "metadata"}:
             return False
         expected_transcript_md5 = hashlib.md5(transcript).hexdigest()

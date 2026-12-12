@@ -84,19 +84,30 @@ class _FakeDrive:
         return _Request(lambda: self.items[fileId].get("data", b""))
 
 
-def _install_fake_media():
+def _install_fake_media(set_module=None):
     google = types.ModuleType("googleapiclient")
     http = types.ModuleType("googleapiclient.http")
     class Media:
         def __init__(self, stream, **kwargs): self.data = stream.read()
     http.MediaIoBaseUpload = Media
-    sys.modules["googleapiclient"] = google
-    sys.modules["googleapiclient.http"] = http
+    set_module = set_module or sys.modules.__setitem__
+    set_module("googleapiclient", google)
+    set_module("googleapiclient.http", http)
 
 
 class Sue1299DriveSinkTests(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
+    missing = object()
+    names = ("googleapiclient", "googleapiclient.http")
+    previous = {name: sys.modules.get(name, missing) for name in names}
+    def restore():
+      for name, value in previous.items():
+        if value is missing:
+          sys.modules.pop(name, None)
+        else:
+          sys.modules[name] = value
+    cls.addClassCleanup(restore)
     _install_fake_media()
 
   def test_drive_sink_creates_then_updates_same_identity(self):
