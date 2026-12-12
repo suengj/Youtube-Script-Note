@@ -146,11 +146,33 @@ def _creation_journal(parent, video_id, kind):
         raise DriveUploadError("creation journal unavailable; operator reconciliation required") from exc
 
 
+def _load_binding_export(path):
+    """Read a bounded private locator without permitting duplicate JSON keys."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read(16385)
+        if len(data) > 16384:
+            raise ValueError("locator too large")
+        binding = json.loads(data, object_pairs_hook=unique_object)
+        if not isinstance(binding, dict):
+            raise ValueError("locator is not an object")
+        return binding
+    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+        raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: cannot read locator") from exc
+
+
 class DriveApiSink:
     """Uploads files idempotently and verifies Drive metadata before returning."""
 
     def __init__(self, service=None, *, source_folder_id=SOURCE_FOLDER_ID, summary_folder_id=SUMMARY_FOLDER_ID,
-                 binding=None, root_parent_id=None):
+                 binding=None, root_parent_id=None, binding_reference=None):
         self.source_folder_id = source_folder_id
         self.summary_folder_id = summary_folder_id
         self._transcripts_id = None
@@ -162,37 +184,41 @@ class DriveApiSink:
         if binding is not None and (export_present or parent_present):
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: conflicting locator inputs")
         if binding_path:
-            try:
-                def unique_object(pairs):
-                    result = {}
-                    for key, value in pairs:
-                        if key in result:
-                            raise ValueError("duplicate JSON key")
-                        result[key] = value
-                    return result
-                with open(binding_path, "rb") as stream:
-                    data = stream.read(16385)
-                if len(data) > 16384:
-                    raise ValueError("locator too large")
-                binding = json.loads(data, object_pairs_hook=unique_object)
-                if not isinstance(binding, dict):
-                    raise ValueError("locator is not an object")
-            except (OSError, ValueError, UnicodeError, RecursionError) as exc:
-                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: cannot read locator") from exc
+            binding = _load_binding_export(binding_path)
             root_parent_id = (os.getenv("P03_BINDING_ROOT_PARENT_ID") or "").strip()
         if binding is None and root_parent_id is not None:
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: parent without locator")
+        reference_present = "P03_BINDING_V1_REFERENCE" in os.environ
+        reference_path = (os.getenv("P03_BINDING_V1_REFERENCE") or "").strip()
+        if reference_present and (not reference_path or binding_reference is not None):
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: invalid reference input")
+        if reference_path:
+            binding_reference = _load_binding_export(reference_path)
         self._binding = binding
         if binding is not None:
-            self._verify_binding(binding, root_parent_id, service)
+            self._verify_binding(binding, root_parent_id, service, binding_reference)
+        elif binding_reference is not None:
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: reference without locator")
         else:
             self._drive = service or self._build_service()
 
-    def _verify_binding(self, binding, root_parent_id, service):
+    def _verify_binding(self, binding, root_parent_id, service, binding_reference):
         """Verify an operator-injected locator without expanding existing writer authority."""
         keys = {"version", "binding_id", "root_id", "source_id", "transcripts_id", "manifest_id", "index_id"}
-        if (not isinstance(binding, dict) or set(binding) != keys or
-                binding.get("version") != "p0-v1" or binding.get("binding_id") != "p03-sources"):
+        if not isinstance(binding, dict) or binding.get("binding_id") != "p03-sources":
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: invalid locator")
+        if binding.get("version") == "p0-v1" and set(binding) == keys:
+            root_name = "YT_summary"
+        elif (binding.get("version") == "p0-v2" and set(binding) == keys | {"root_name"} and
+              binding.get("root_name") == "01_YouTube"):
+            if (not isinstance(binding_reference, dict) or set(binding_reference) != keys or
+                    binding_reference.get("version") != "p0-v1" or
+                    binding_reference.get("binding_id") != "p03-sources" or
+                    any(binding_reference.get(k) != binding.get(k) for k in
+                        ("root_id", "source_id", "transcripts_id", "manifest_id", "index_id"))):
+                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: v1 identity reference mismatch")
+            root_name = "01_YouTube"
+        else:
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: invalid locator")
         ids = [binding[k] for k in ("root_id", "source_id", "transcripts_id", "manifest_id", "index_id")]
         if (any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", v) for v in ids) or
@@ -203,7 +229,7 @@ class DriveApiSink:
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: locator or authorization mismatch")
         self._drive = service or self._build_service()
         folder = "application/vnd.google-apps.folder"
-        specs = (("root_id", "YT_summary", root_parent_id, folder),
+        specs = (("root_id", root_name, root_parent_id, folder),
                  ("source_id", "source", binding["root_id"], folder),
                  ("transcripts_id", "transcripts", binding["root_id"], folder),
                  ("manifest_id", "manifest.yaml", binding["root_id"], None),
