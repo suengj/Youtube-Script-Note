@@ -374,3 +374,84 @@ def test_pending_journal_visible_to_fresh_process():
             "j=c.__enter__(); print(j.value['state']); c.__exit__(None,None,None)")
     result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True)
     assert result.stdout.strip() == 'pending'
+
+
+def test_fallback_id_mismatch_after_successful_preflight_never_mutates(monkeypatch):
+    import hashlib
+    from drive_api_sink import SOURCE_FOLDER_ID
+    drive = _api_fixture(monkeypatch)
+    sink = DriveApiSink(drive)
+    first = sink.upload_video(**_upload_args())
+    known_id = first['summary']['id']
+    original = dict(drive.items[known_id])
+    alternate = dict(original)
+    alternate.update({'id': 'alternate', 'data': b'untouched', 'size': '9',
+                      'md5Checksum': hashlib.md5(b'untouched').hexdigest()})
+    drive.items['alternate'] = alternate
+    original_get, original_list, original_update = drive.get, drive.list, drive.update
+    counts, updates = [], []
+    def stale(**kwargs):
+        if f"'{SOURCE_FOLDER_ID}' in parents" in kwargs.get('q', ''):
+            return Request({'files': []})
+        return original_list(**kwargs)
+    def changing_get(fileId, **kwargs):
+        if fileId == known_id:
+            counts.append(fileId)
+            if len(counts) == 2:
+                return Request(dict(alternate))
+        return original_get(fileId=fileId, **kwargs)
+    def capture_update(**kwargs):
+        updates.append(kwargs['fileId'])
+        return original_update(**kwargs)
+    drive.list, drive.get, drive.update = stale, changing_get, capture_update
+    with pytest.raises(DriveUploadError, match='incorrect ID'):
+        sink.upload_video(**{**_upload_args(), 'summary': b'changed'})
+    assert len(counts) == 2  # first fallback passed preflight; second returned the wrong ID
+    assert not updates
+    assert drive.items[known_id]['data'] == original['data']
+    assert drive.items['alternate']['data'] == b'untouched'
+
+
+@pytest.mark.parametrize('kind', ['summary', 'transcript', 'metadata'])
+def test_fresh_video_runner_pending_journal_refuses_before_generation(kind, tmp_path, monkeypatch):
+    import types
+    import pandas as pd
+    import main
+    from drive_api_sink import SOURCE_FOLDER_ID, _creation_journal
+    drive = _api_fixture(monkeypatch)
+    sink = DriveApiSink(drive)
+    parent = SOURCE_FOLDER_ID if kind == 'summary' else 'transcripts-folder'
+    with _creation_journal(parent, 'abcdefghijk', kind) as journal:
+        journal.save('pending')
+    root = tmp_path / 'fresh'
+    root.mkdir()
+    for name in ('audio', 'full', 'smm', 'md', 'logs', 'hf'):
+        (root / name).mkdir()
+    calls = []
+    def download(**kwargs):
+        subs_dir = __import__('pathlib').Path(kwargs['config']['JOB_SUBS_DIR'])
+        subs_dir.mkdir(parents=True, exist_ok=True)
+        subs = subs_dir / 'abcdefghijk.en.vtt'
+        subs.write_text('WEBVTT\n\n00:00:00.000 --> 00:00:01.000\ncaption text\n')
+        return (None, 'title', 'abcdefghijk', 0, '', '', str(subs), 'auto', 'en', 'channel', '20240101')
+    monkeypatch.setenv('P03_DRIVE_BACKEND', 'api')
+    monkeypatch.setenv('P03_REPO_COMMIT', 'synthetic-test-revision')
+    monkeypatch.setattr(main.stt, 'extract_youtube_id', lambda *_: 'abcdefghijk')
+    monkeypatch.setattr(main.stt, 'clear_last_ytdlp_failure', lambda: None)
+    monkeypatch.setattr(main.stt, 'yt_downloader', download)
+    monkeypatch.setattr(main.stt, 'subtitle_file_to_plain_text', lambda *_: 'caption text')
+    monkeypatch.setattr(main.stt, 'sanitize_filename', lambda value, **kwargs: value)
+    monkeypatch.setattr(main, '_build_transcript_cache', lambda *a, **k: types.SimpleNamespace(put=lambda *a, **k: None))
+    monkeypatch.setattr(main, '_find_exact_durable_full_transcript', lambda *a, **k: None)
+    monkeypatch.setattr(main, '_read_durable_full_transcript', lambda *a, **k: (None, None))
+    monkeypatch.setattr(main, 'summarize_with_pipeline', lambda *a, **k: calls.append('model'))
+    config = {'WORK_PATH': str(root), 'DATA_ROOT': str(root), 'USE_JOB_WORKSPACE': True,
+              'TRANSCRIPT_CACHE_ENABLED': False, 'SAVE_FULL_WHEN_AUTO_SUBS': False,
+              'LLM_PIPELINE_MODE': 'direct_luna', 'DRIVE_API_SINK': sink}
+    args = ('https://www.youtube.com/watch?v=abcdefghijk', config, None, None, pd.DataFrame(), str(root),
+            *(str(root / name) for name in ('audio', 'full', 'smm', 'md', 'logs', 'hf')))
+    result = main.process_single_video(*args)
+    assert result.status not in ('success', 'already_existed')
+    assert 'operator reconciliation' in result.error_message
+    assert not calls
+    assert not list(root.glob('tmp/jobs/abcdefghijk/*generation*'))

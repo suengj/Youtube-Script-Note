@@ -779,6 +779,8 @@ class DriveApiSink:
                                              supportsAllDrives=True).execute()
                     except Exception as exc:
                         raise DriveUploadError("creation journal ID lookup failed; operator reconciliation required") from exc
+                    if not isinstance(existing, dict) or existing.get("id") != known_id:
+                        raise DriveUploadError("creation journal returned incorrect ID; operator reconciliation required")
             try:
                 if existing:
                     current = files.get(fileId=existing["id"], fields="id,name,mimeType,parents,size,md5Checksum,appProperties,trashed",
@@ -996,10 +998,20 @@ class DriveApiSink:
             raise DriveUploadError("invalid video identity or caption revision input")
         input_revision = _sha(transcript)
         try:
+            # A cache miss must never bypass a prior unresolved creation.
+            with _creation_journal(self.source_folder_id, video_id, "summary") as journal:
+                if journal.value and journal.value["state"] == "pending":
+                    raise DriveUploadError("unresolved create; operator reconciliation required")
+            transcript_folder = self._transcripts_folder()
+            for kind in ("transcript", "metadata"):
+                with _creation_journal(transcript_folder, video_id, kind) as journal:
+                    if journal.value and journal.value["state"] == "pending":
+                        raise DriveUploadError("unresolved create; operator reconciliation required")
             predicate = f"appProperties has {{ key='p03_video_id' and value='{video_id}' }}"
             summaries = self._list_children(self.source_folder_id, predicate)
-            transcript_folder = self._transcripts_folder()
             children = self._list_children(transcript_folder, predicate)
+        except DriveUploadError:
+            raise
         except Exception as exc:
             raise DriveUploadError(f"Drive dedupe lookup failed: {type(exc).__name__}") from exc
         all_files = summaries + children
