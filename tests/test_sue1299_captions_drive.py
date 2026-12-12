@@ -182,7 +182,8 @@ class Sue1299DriveSinkTests(unittest.TestCase):
   def test_every_inner_readback_identity_field_is_checked(self):
     with patch("drive_api_sink.time.sleep", return_value=None):
       for field in ("id", "parents", "size", "md5Checksum", "appProperties"):
-        with self.subTest(field=field), self.assertRaises(DriveUploadError):
+        with self.subTest(field=field), tempfile.TemporaryDirectory() as journal, \
+             patch.dict(__import__("os").environ, {"P03_CREATE_JOURNAL_DIR": journal}), self.assertRaises(DriveUploadError):
           sink = DriveApiSink(_FakeDrive(bad_readback=field))
           sink.upload_video(summary_name=f"title_{VIDEO_ID}.md", summary=b"summary", transcript=b"transcript", metadata={}, video_id=VIDEO_ID)
 

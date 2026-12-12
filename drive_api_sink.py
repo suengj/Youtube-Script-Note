@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -63,6 +64,86 @@ def _manifest_retains_items(before_doc, after_doc):
         any(_manifest_item_tokens(item) & tokens for tokens in after_tokens)
         for item in before_doc.get("items", [])
     )
+
+
+@contextmanager
+def _creation_journal(parent, video_id, kind):
+    """Durably fence one artifact creation across cooperating local processes."""
+    import fcntl
+    configured = (os.getenv("P03_CREATE_JOURNAL_DIR") or "").strip()
+    if "P03_CREATE_JOURNAL_DIR" in os.environ and not configured:
+        raise DriveUploadError("creation journal path must not be blank")
+    root = Path(configured).expanduser() if configured else Path.home() / ".local/state/p03-create-journal"
+    if not root.is_absolute():
+        raise DriveUploadError("creation journal path must be absolute")
+    try:
+        for part in (root, *root.parents):
+            if part.is_symlink():
+                raise DriveUploadError("creation journal path contains a symlink")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = _sha(json.dumps([parent, video_id, kind], separators=(",", ":")).encode())
+        record_path = root / (key + ".json")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(root / (key + ".lock"), flags, 0o600)
+        with os.fdopen(fd, "r+b", buffering=0) as lock:
+            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+                raise DriveUploadError("invalid creation journal lock")
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                record_fd = os.open(record_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except FileNotFoundError:
+                record = None
+            else:
+                with os.fdopen(record_fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise DriveUploadError("invalid creation journal file")
+                    payload = stream.read(4097)
+                def unique(pairs):
+                    result = {}
+                    for name, value in pairs:
+                        if name in result:
+                            raise ValueError("duplicate journal key")
+                        result[name] = value
+                    return result
+                try:
+                    if not payload or len(payload) > 4096:
+                        raise ValueError("empty or oversized journal")
+                    record = json.loads(payload, object_pairs_hook=unique)
+                    if (not isinstance(record, dict) or set(record) != {"version", "state", "id"} or
+                            type(record["version"]) is not int or record["version"] != 1 or
+                            record["state"] not in ("pending", "resolved") or not isinstance(record["id"], str) or
+                            (record["state"] == "pending" and record["id"] != "") or
+                            (record["state"] == "resolved" and not re.fullmatch(r"[A-Za-z0-9_-]+", record["id"]))):
+                        raise ValueError("invalid journal fields")
+                except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+                    raise DriveUploadError("invalid creation journal record; operator reconciliation required") from exc
+            class Journal:
+                value = record
+                def save(self, state, file_id=""):
+                    data = json.dumps({"version": 1, "state": state, "id": file_id}, sort_keys=True).encode()
+                    temp_fd, temp_name = tempfile.mkstemp(prefix=".p03-journal-", dir=root)
+                    try:
+                        with os.fdopen(temp_fd, "wb") as stream:
+                            stream.write(data)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(temp_name, record_path)
+                        dir_fd = os.open(root, os.O_RDONLY)
+                        try:
+                            os.fsync(dir_fd)
+                        finally:
+                            os.close(dir_fd)
+                    finally:
+                        try:
+                            os.unlink(temp_name)
+                        except FileNotFoundError:
+                            pass
+                    self.value = {"version": 1, "state": state, "id": file_id}
+            yield Journal()
+    except DriveUploadError:
+        raise
+    except OSError as exc:
+        raise DriveUploadError("creation journal unavailable; operator reconciliation required") from exc
 
 
 class DriveApiSink:
@@ -628,7 +709,38 @@ class DriveApiSink:
             raise DriveUploadError("unverified same-name legacy artifact requires reconciliation")
         return None
 
+    def _plan_artifact(self, parent, name, video_id, kind):
+        existing = self._find(parent, name, video_id, kind)
+        with _creation_journal(parent, video_id, kind) as journal:
+            if journal.value and journal.value["state"] == "pending":
+                raise DriveUploadError("unresolved create; operator reconciliation required")
+            if journal.value:
+                known_id = journal.value["id"]
+                if existing and existing.get("id") != known_id:
+                    raise DriveUploadError("creation journal conflicts with Drive identity")
+                if not existing:
+                    try:
+                        existing = self._drive.files().get(fileId=known_id,
+                            fields="id,name,mimeType,parents,appProperties,trashed", supportsAllDrives=True).execute()
+                    except Exception as exc:
+                        raise DriveUploadError("creation journal ID lookup failed; operator reconciliation required") from exc
+                    expected_mime = {"summary": "text/markdown", "transcript": "text/markdown", "metadata": "application/json"}[kind]
+                    props = existing.get("appProperties") if isinstance(existing, dict) else None
+                    if (not isinstance(existing, dict) or existing.get("id") != known_id or
+                            existing.get("parents") != [parent] or existing.get("mimeType") != expected_mime or
+                            existing.get("trashed") is True or
+                            not isinstance(existing.get("name"), str) or not isinstance(props, dict) or
+                            props.get("p03_video_id") != video_id or props.get("p03_kind") != kind):
+                        raise DriveUploadError("creation journal identity verification failed")
+            return existing
+
     def _upload(self, parent: str, name: str, data: bytes, video_id: str, kind: str, mime: str, input_revision: str):
+        with _creation_journal(parent, video_id, kind) as journal:
+            if journal.value and journal.value["state"] == "pending":
+                raise DriveUploadError("unresolved create; operator reconciliation required")
+            return self._upload_with_journal(parent, name, data, video_id, kind, mime, input_revision, journal)
+
+    def _upload_with_journal(self, parent, name, data, video_id, kind, mime, input_revision, journal):
         from googleapiclient.http import MediaIoBaseUpload
         body = {"name": name, "appProperties": {"p03_video_id": video_id, "p03_kind": kind, "p03_input_revision": input_revision}}
         files = self._drive.files()
@@ -638,20 +750,49 @@ class DriveApiSink:
             # Re-query each attempt so an uncertain create response becomes an update.
             # Identity ambiguity must fail immediately, before any write.
             existing = self._find(parent, name, video_id, kind)
-            if uncertain_create and not existing:
-                raise DriveUploadError("uncertain create not rediscovered; refusing another create")
+            if uncertain_create:
+                if not existing:
+                    raise DriveUploadError("uncertain create not rediscovered; operator reconciliation required")
+                candidate_id = existing["id"]
+                candidate = files.get(fileId=candidate_id, fields="id,name,mimeType,parents,size,md5Checksum,appProperties,trashed",
+                                      supportsAllDrives=True).execute()
+                payload = files.get_media(fileId=candidate_id).execute()
+                if (candidate.get("id") != candidate_id or candidate.get("name") != name or
+                        candidate.get("parents") != [parent] or candidate.get("mimeType") != mime or
+                        candidate.get("trashed") is True or
+                        candidate.get("appProperties", {}).get("p03_video_id") != video_id or
+                        candidate.get("appProperties", {}).get("p03_kind") != kind or
+                        candidate.get("appProperties", {}).get("p03_input_revision") != input_revision or
+                        not isinstance(payload, bytes) or payload != data or
+                        str(candidate.get("size")) != str(len(data)) or
+                        candidate.get("md5Checksum") != hashlib.md5(data).hexdigest()):
+                    raise DriveUploadError("uncertain create identity mismatch; operator reconciliation required")
+                journal.save("resolved", candidate_id)
+                uncertain_create = False
+            if journal.value and journal.value["state"] == "resolved":
+                known_id = journal.value["id"]
+                if existing and existing.get("id") != known_id:
+                    raise DriveUploadError("creation journal conflicts with Drive identity")
+                if not existing:
+                    try:
+                        existing = files.get(fileId=known_id, fields="id,name,mimeType,parents,size,md5Checksum,appProperties,trashed",
+                                             supportsAllDrives=True).execute()
+                    except Exception as exc:
+                        raise DriveUploadError("creation journal ID lookup failed; operator reconciliation required") from exc
             try:
                 if existing:
-                    current = files.get(fileId=existing["id"], fields="id,name,mimeType,parents,size,md5Checksum,appProperties",
+                    current = files.get(fileId=existing["id"], fields="id,name,mimeType,parents,size,md5Checksum,appProperties,trashed",
                                         supportsAllDrives=True).execute()
                     props = current.get("appProperties") if isinstance(current, dict) else None
                     if (not isinstance(current, dict) or current.get("id") != existing["id"] or
                             current.get("parents") != [parent] or current.get("name") != existing.get("name") or
-                            current.get("mimeType") != mime or not isinstance(props, dict) or
+                            current.get("mimeType") != mime or current.get("trashed") is True or not isinstance(props, dict) or
                             not re.fullmatch(r"[0-9]+", str(current.get("size", ""))) or
                             not re.fullmatch(r"[0-9a-f]{32}", str(current.get("md5Checksum", ""))) or
                             props.get("p03_video_id") != video_id or props.get("p03_kind") != kind):
                         raise DriveUploadError("existing artifact identity verification failed")
+                    if not journal.value:
+                        journal.save("resolved", existing["id"])
                     if (current.get("name") == name and props.get("p03_input_revision") == input_revision and
                             str(current.get("size")) == str(len(data)) and
                             current.get("md5Checksum") == hashlib.md5(data).hexdigest()):
@@ -666,8 +807,14 @@ class DriveApiSink:
                         raise DriveUploadError("Drive update returned incorrect ID")
                 else:
                     create_body = {**body, "parents": [parent]}
+                    journal.save("pending")
                     uncertain_create = True
-                    fid = files.create(body=create_body, media_body=media, fields="id", supportsAllDrives=True).execute()["id"]
+                    result = files.create(body=create_body, media_body=media, fields="id", supportsAllDrives=True).execute()
+                    fid = result.get("id") if isinstance(result, dict) else None
+                    if not isinstance(fid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", fid):
+                        raise DriveUploadError("create returned invalid ID; operator reconciliation required")
+                    journal.save("resolved", fid)
+                    uncertain_create = False
                 meta = files.get(fileId=fid, fields="id,name,mimeType,parents,size,md5Checksum,appProperties,headRevisionId", supportsAllDrives=True).execute()
                 expected_md5 = hashlib.md5(data).hexdigest()
                 if (fid != meta.get("id") or name != meta.get("name") or meta.get("parents") != [parent] or meta.get("mimeType") != mime or
@@ -717,7 +864,9 @@ class DriveApiSink:
         return self._transcripts_id
 
     def _state_backup_folder(self):
-        """Find or create the dedicated state-backup folder under YT_summary."""
+        """Resolve legacy backup destination; bound mode lacks an approved backup ID."""
+        if self._binding is not None:
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: bound backup ID not provided")
         files = self._drive.files()
         resp = files.list(
             q=f"'{self.summary_folder_id}' in parents and name='state-backup' and trashed=false",
@@ -735,8 +884,6 @@ class DriveApiSink:
             raise DriveUploadError("ambiguous or invalid state-backup folders")
         if matches:
             return matches[0]["id"]
-        if self._binding is not None:
-            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: bound state-backup folder missing")
         return files.create(body={"name": "state-backup", "mimeType": "application/vnd.google-apps.folder",
                                  "parents": [self.summary_folder_id]}, fields="id", supportsAllDrives=True).execute()["id"]
 
@@ -819,9 +966,9 @@ class DriveApiSink:
         transcript_name = stem + ".transcript.md"
         meta_name = stem + ".meta.json"
         # Validate all three destinations before any artifact mutation.
-        self._find(self.source_folder_id, summary_name, video_id, "summary")
-        self._find(transcripts_id, transcript_name, video_id, "transcript")
-        prior_meta = self._find(transcripts_id, meta_name, video_id, "metadata")
+        self._plan_artifact(self.source_folder_id, summary_name, video_id, "summary")
+        self._plan_artifact(transcripts_id, transcript_name, video_id, "transcript")
+        prior_meta = self._plan_artifact(transcripts_id, meta_name, video_id, "metadata")
         if prior_meta and prior_meta.get("name") == meta_name:
             try:
                 old_bytes = self.download_bytes(prior_meta["id"])
@@ -868,16 +1015,23 @@ class DriveApiSink:
                 matched[kind] = item
         if set(matched) != {"summary", "transcript", "metadata"}:
             return False
+        # Recheck all same-name and all-revision identities before success or manifest repair.
+        for kind, item in matched.items():
+            parent = self.source_folder_id if kind == "summary" else transcript_folder
+            verified = self._plan_artifact(parent, item.get("name", ""), video_id, kind)
+            if not verified or verified.get("id") != item.get("id"):
+                raise DriveUploadError("ambiguous existing artifact identity")
         expected_transcript_md5 = hashlib.md5(transcript).hexdigest()
         try:
             readbacks = {kind: self._drive.files().get(
-                fileId=item["id"], fields="id,name,parents,size,md5Checksum,appProperties",
+                fileId=item["id"], fields="id,name,mimeType,parents,size,md5Checksum,appProperties,trashed",
                 supportsAllDrives=True).execute() for kind, item in matched.items()}
             for kind, meta in readbacks.items():
                 parent = self.source_folder_id if kind == "summary" else transcript_folder
                 props = meta.get("appProperties", {})
-                if (meta.get("id") != matched[kind].get("id") or
-                        parent not in meta.get("parents", []) or
+                expected_mime = "application/json" if kind == "metadata" else "text/markdown"
+                if (meta.get("id") != matched[kind].get("id") or meta.get("trashed") is True or
+                        meta.get("parents") != [parent] or meta.get("mimeType") != expected_mime or
                         meta.get("name") != matched[kind].get("name") or
                         int(meta.get("size", -1)) < 0 or
                         not re.fullmatch(r"[0-9a-f]{32}", str(meta.get("md5Checksum", ""))) or

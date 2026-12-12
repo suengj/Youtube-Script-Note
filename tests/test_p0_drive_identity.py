@@ -173,7 +173,7 @@ def test_folder_list_invalid_never_creates(response):
 def test_bound_missing_state_backup_refuses_create():
     sink = DriveApiSink(Drive({None: {'files': []}}))
     sink._binding = {'transcripts_id': 'expected'}
-    with pytest.raises(DriveUploadError, match='bound state-backup'):
+    with pytest.raises(DriveUploadError, match='bound backup ID'):
         sink._state_backup_folder()
 
 
@@ -272,5 +272,105 @@ def test_bound_backup_entry_refuses_missing_destination_before_writes(monkeypatc
     sink._binding = {'transcripts_id': 'expected'}
     monkeypatch.setattr(backup, 'build_archive', lambda *_: ('unused.tar.gz', b'archive'))
     monkeypatch.setattr(backup, 'validate_archive', lambda *_: None)
-    with pytest.raises(DriveUploadError, match='bound state-backup'):
+    with pytest.raises(DriveUploadError, match='bound backup ID'):
         backup.backup_state(sink, 'unused', 'unused')
+
+
+def test_lost_create_remains_fenced_across_new_sink_with_stale_list(monkeypatch):
+    drive = _api_fixture(monkeypatch)
+    original_create, original_list = drive.create, drive.list
+    created = []
+    def uncertain(**kwargs):
+        request = original_create(**kwargs)
+        def execute():
+            created.append(request.execute()['id'])
+            raise OSError('lost create response')
+        return type('R', (), {'execute': lambda self: execute()})()
+    def stale(**kwargs):
+        if created and "name='transcripts'" not in kwargs.get('q', ''):
+            return Request({'files': []})
+        return original_list(**kwargs)
+    drive.create, drive.list = uncertain, stale
+    with pytest.raises(DriveUploadError):
+        DriveApiSink(drive).upload_video(**_upload_args())
+    with pytest.raises(DriveUploadError, match='operator reconciliation'):
+        DriveApiSink(drive).upload_video(**_upload_args())
+    assert len(created) == 1
+
+
+@pytest.mark.parametrize('duplicate_kind', ['untagged_name', 'other_revision'])
+def test_already_uploaded_refuses_duplicates_before_manifest_repair(duplicate_kind, monkeypatch):
+    drive = _api_fixture(monkeypatch)
+    sink = DriveApiSink(drive)
+    result = sink.upload_video(**_upload_args())
+    original = drive.items[result['summary']['id']]
+    duplicate = dict(original)
+    duplicate['id'] = 'duplicate'
+    duplicate['appProperties'] = dict(original['appProperties'])
+    if duplicate_kind == 'untagged_name':
+        duplicate['appProperties'] = {}
+    else:
+        duplicate['name'] = 'other_abcdefghijk.md'
+        duplicate['appProperties']['p03_input_revision'] = 'different'
+    drive.items['duplicate'] = duplicate
+    monkeypatch.setattr(sink, '_merge_manifest_summary', lambda **kwargs: pytest.fail('manifest repair on ambiguity'))
+    with pytest.raises(DriveUploadError, match='ambiguous'):
+        sink.already_uploaded(video_id='abcdefghijk', transcript=b'transcript')
+
+
+def test_bound_backup_same_name_replacement_refused_at_entry(monkeypatch):
+    import p03_state_backup as backup
+    replacement = {'id': 'replacement', 'name': 'state-backup', 'parents': ['root'],
+                   'mimeType': 'application/vnd.google-apps.folder'}
+    sink = DriveApiSink(Drive({None: {'files': [replacement]}}), summary_folder_id='root')
+    sink._binding = {'transcripts_id': 'expected'}
+    monkeypatch.setattr(backup, 'build_archive', lambda *_: ('unused.tar.gz', b'archive'))
+    monkeypatch.setattr(backup, 'validate_archive', lambda *_: None)
+    with pytest.raises(DriveUploadError, match='bound backup ID'):
+        backup.backup_state(sink, 'unused', 'unused')
+
+
+@pytest.mark.parametrize('payload', [b'', b'null', b'{', b'{"version":1,"version":1}'])
+def test_invalid_existing_journal_refuses(payload, monkeypatch):
+    from drive_api_sink import _creation_journal, _sha
+    import json, os
+    from pathlib import Path
+    root = Path(os.environ['P03_CREATE_JOURNAL_DIR'])
+    root.mkdir()
+    key = _sha(json.dumps(['source', 'abcdefghijk', 'summary'], separators=(',', ':')).encode())
+    (root / (key + '.json')).write_bytes(payload)
+    with pytest.raises(DriveUploadError, match='invalid creation journal'):
+        with _creation_journal('source', 'abcdefghijk', 'summary'):
+            pass
+
+
+def test_failed_atomic_resolution_preserves_pending(monkeypatch):
+    import drive_api_sink
+    with drive_api_sink._creation_journal('source', 'abcdefghijk', 'summary') as journal:
+        journal.save('pending')
+        with monkeypatch.context() as patch:
+            patch.setattr(drive_api_sink.os, 'replace', lambda *_: (_ for _ in ()).throw(OSError('crash')))
+            with pytest.raises(OSError):
+                journal.save('resolved', 'one')
+    with drive_api_sink._creation_journal('source', 'abcdefghijk', 'summary') as journal:
+        assert journal.value == {'version': 1, 'state': 'pending', 'id': ''}
+
+
+def test_known_id_trashed_refused_even_when_search_stale(monkeypatch):
+    drive = _api_fixture(monkeypatch)
+    result = DriveApiSink(drive).upload_video(**_upload_args())
+    drive.items[result['summary']['id']]['trashed'] = True
+    with pytest.raises(DriveUploadError, match='journal identity'):
+        DriveApiSink(drive).upload_video(**_upload_args())
+
+
+def test_pending_journal_visible_to_fresh_process():
+    import subprocess, sys
+    from drive_api_sink import _creation_journal
+    with _creation_journal('source', 'abcdefghijk', 'summary') as journal:
+        journal.save('pending')
+    code = ("from drive_api_sink import _creation_journal; "
+            "c=_creation_journal('source','abcdefghijk','summary'); "
+            "j=c.__enter__(); print(j.value['state']); c.__exit__(None,None,None)")
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == 'pending'
