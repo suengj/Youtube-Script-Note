@@ -44,36 +44,12 @@ def selective_mirror_enabled() -> bool:
 
 
 def discover_yt_summary_root() -> Optional[Path]:
-    """Find Google Drive Desktop local YT_summary folder (no hard-coded account path)."""
+    """Resolve only an explicit operator-supplied mount; do not search aliases."""
     raw = (os.getenv("P03_DRIVE_SYNC_ROOT") or "").strip()
-    if raw:
-        path = Path(raw).expanduser()
-        return path if path.is_dir() else None
-
-    if not DRIVE_CLOUD_STORAGE.is_dir():
+    if not raw:
         return None
-
-    rel_candidates = [
-        Path("내 드라이브") / "PJT" / "YT_summary",
-        Path("My Drive") / "PJT" / "YT_summary",
-        Path("내 드라이브") / "YT_summary",
-        Path("My Drive") / "YT_summary",
-    ]
-    for mount in sorted(DRIVE_CLOUD_STORAGE.glob("GoogleDrive-*")):
-        if not mount.is_dir():
-            continue
-        for rel in rel_candidates:
-            candidate = mount / rel
-            if candidate.is_dir():
-                return candidate
-        # Fallback: shallow search for YT_summary under mount (max depth 4)
-        try:
-            for path in mount.rglob("YT_summary"):
-                if path.is_dir() and path.name == "YT_summary":
-                    return path
-        except OSError:
-            continue
-    return None
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() and path.is_dir() else None
 
 
 def verify_sync_root(sync_root: Path) -> None:
@@ -97,6 +73,10 @@ def load_config(
 
     if sync_root:
         root = Path(sync_root).expanduser()
+        configured = (os.getenv("P03_DRIVE_SYNC_ROOT") or "").strip()
+        if (not root.is_absolute() or not root.is_dir() or
+                (configured and root.resolve() != Path(configured).expanduser().resolve())):
+            raise DriveSyncConfigError("explicit Drive sync roots are invalid or disagree")
     else:
         root = discover_yt_summary_root()
     if root is None:

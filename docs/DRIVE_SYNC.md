@@ -1,52 +1,9 @@
-# Google Drive Desktop — YT_summary sync
+# P03 Drive transport and Mac mirror
 
-## Active transport (V1)
+The P03 API sink is the canonical production writer for source artifacts and the manifest. P03 also owns the classification index. A Google Drive Desktop mount is not a second production producer. Existing delivery-only, owner approval and writer fences remain in force; do not activate a Desktop writer while the API writer is authoritative. See `MANIFEST_CONTRACT.md`, `JEV_CLASSIFICATION.md`, and `P03_BINDING.md`.
 
-Finalized Markdown summaries are copied to a **local Google Drive Desktop mount** under `YT_summary/source/` with an idempotent `manifest.yaml`. Google Drive Desktop handles cloud sync.
+The legacy Desktop sync utilities remain for explicitly authorized compatibility and offline fixtures. They require an explicit absolute `P03_DRIVE_SYNC_ROOT` or explicit `sync_root`; name search and shallow or recursive mount discovery are no longer used. When both are given they must resolve to the same directory. A path alone does not verify a Drive ID, parent, permissions or authorize a write. Before any separately approved use, the operator must independently match the mount to the reviewed `p03-sources` binding, verify parent and file identity, and ensure the existing manifest writer fence permits the operation. Without that evidence, stop.
 
-No Google Drive API upload, OAuth, or service-account credentials in the active path.
+`OUTPUT_MD_PATH` is the local mirror target; existing selective-mirror and receiver behavior is unchanged. Do not delete existing Obsidian notes or enable a new mirror as part of this work. State and manifest histories are retained. The `legacy/drive_api_sync` directory is historical; the active API writer is `drive_api_sink.py`.
 
-## Storage / mirror split (SUE-1298)
-
-Per video, `scripts/drive_yt_summary/publish.py` runs after the final Markdown is generated (content unchanged):
-
-1. **Staging** (`WORK_PATH/output_md_staging/`) - work/retry cache only. Deleted only after the Drive write is verified (local readback hash). Leftovers are retried by `flush_staging` at batch end.
-2. **Drive Desktop** (`P03_DRIVE_SYNC_ROOT/source/`) - canonical, all channels. Same hash = no-op; changed content = same file, `revision` + 1 in state/manifest (with `video_id`, `hash`).
-3. **Obsidian mirror** (`OUTPUT_MD_PATH`) - with `P03_SELECTIVE_MIRROR` off (default) every channel is mirrored to the vault and catalogued as before. With it on, only channels where `video_config["obsidian_mirror"]` is true are mirrored. The flag is flipped by SUE-1299 after proof. Whenever the Drive write is not ok, the note is mirrored regardless, so an outage never leaves it only in staging.
-
-Drive and mirror failures are isolated. `P03_DRIVE_SYNC_ENABLED=0` keeps the legacy behaviour (everything to `OUTPUT_MD_PATH`). Cloud readback is SUE-1299; Linux direct API is SUE-1314. One writer per host (Desktop path active on Mac).
-
-## Configuration
-
-| Variable | Purpose |
-|----------|---------|
-| `OUTPUT_MD_PATH` | Pipeline Markdown output directory |
-| `P03_DRIVE_SYNC_ROOT` | Local `YT_summary` folder (auto-discovered if unset) |
-| `P03_SELECTIVE_MIRROR` | `1` mirrors only obsidian-marked channels to the vault (default off: mirror all) |
-| `P03_DRIVE_SYNC_ENABLED` | `0` disables sync (pipeline output unaffected) |
-| `P03_JEV_CLASSIFY_ENABLED` | `1` runs JEV classify-if-needed after each verified Drive write (default off) |
-
-## Classification index
-
-P03 owns `YT_summary/classification-index.json` and is its only writer. See `docs/JEV_CLASSIFICATION.md`.
-
-## CLI
-
-```bash
-python scripts/sync_yt_summary_to_drive.py --dry-run
-python scripts/sync_yt_summary_to_drive.py --limit 3
-python scripts/sync_yt_summary_to_drive.py --backfill-date 2026-08-31
-python scripts/sync_yt_summary_to_drive.py --migrate-legacy-only
-```
-
-## Retired API path
-
-See `legacy/drive_api_sync/README.md` — quarantined; zero runtime weight.
-
-### Why API was retired
-
-Service accounts can access shared personal My Drive folders but cannot upload file bodies (`403 storageQuotaExceeded`). Drive Desktop filesystem sync avoids API quota and OAuth lifecycle.
-
-## State
-
-`{index}/drive_yt_summary_sync_state.json` — local idempotent sync state (not a workflow database).
+No backfill, migration, cloud readback, scheduling, or production activation is authorized by this document. Rollback is described in `P03_BINDING.md`; retain existing artifacts and checkpoints.
