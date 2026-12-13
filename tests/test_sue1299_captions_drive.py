@@ -28,6 +28,8 @@ class _FakeDrive:
         import hashlib
         self.items = {}
         self.n = 1
+        self.items["transcripts-folder"] = {"id": "transcripts-folder", "name": "transcripts",
+            "mimeType": "application/vnd.google-apps.folder", "parents": [SUMMARY_FOLDER_ID]}
         self.update_calls = []
         self.mismatch = mismatch
         self.mismatch_name = mismatch_name
@@ -52,7 +54,7 @@ class _FakeDrive:
             self.n += 1; fid = str(self.n)
             data = getattr(media_body, "data", b"")
             bad = self.mismatch or body.get("name") == self.mismatch_name
-            self.items[fid] = {**body, "id": fid, "size": str(len(data)), "md5Checksum": "bad" if bad else __import__("hashlib").md5(data).hexdigest(), "data": data}
+            self.items[fid] = {**body, "mimeType": body.get("mimeType") or getattr(media_body, "mimetype", ""), "id": fid, "size": str(len(data)), "md5Checksum": "bad" if bad else __import__("hashlib").md5(data).hexdigest(), "data": data}
             if body.get("mimeType") == "application/vnd.google-apps.folder": self.items[fid]["size"] = "0"
             return {"id": fid}
         return _Request(run)
@@ -84,19 +86,32 @@ class _FakeDrive:
         return _Request(lambda: self.items[fileId].get("data", b""))
 
 
-def _install_fake_media():
+def _install_fake_media(set_module=None):
     google = types.ModuleType("googleapiclient")
     http = types.ModuleType("googleapiclient.http")
     class Media:
-        def __init__(self, stream, **kwargs): self.data = stream.read()
+        def __init__(self, stream, **kwargs):
+            self.data = stream.read()
+            self.mimetype = kwargs.get("mimetype")
     http.MediaIoBaseUpload = Media
-    sys.modules["googleapiclient"] = google
-    sys.modules["googleapiclient.http"] = http
+    set_module = set_module or sys.modules.__setitem__
+    set_module("googleapiclient", google)
+    set_module("googleapiclient.http", http)
 
 
 class Sue1299DriveSinkTests(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
+    missing = object()
+    names = ("googleapiclient", "googleapiclient.http")
+    previous = {name: sys.modules.get(name, missing) for name in names}
+    def restore():
+      for name, value in previous.items():
+        if value is missing:
+          sys.modules.pop(name, None)
+        else:
+          sys.modules[name] = value
+    cls.addClassCleanup(restore)
     _install_fake_media()
 
   def test_drive_sink_creates_then_updates_same_identity(self):
@@ -167,7 +182,8 @@ class Sue1299DriveSinkTests(unittest.TestCase):
   def test_every_inner_readback_identity_field_is_checked(self):
     with patch("drive_api_sink.time.sleep", return_value=None):
       for field in ("id", "parents", "size", "md5Checksum", "appProperties"):
-        with self.subTest(field=field), self.assertRaises(DriveUploadError):
+        with self.subTest(field=field), tempfile.TemporaryDirectory() as journal, \
+             patch.dict(__import__("os").environ, {"P03_CREATE_JOURNAL_DIR": journal}), self.assertRaises(DriveUploadError):
           sink = DriveApiSink(_FakeDrive(bad_readback=field))
           sink.upload_video(summary_name=f"title_{VIDEO_ID}.md", summary=b"summary", transcript=b"transcript", metadata={}, video_id=VIDEO_ID)
 

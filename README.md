@@ -89,13 +89,13 @@ Offline/unit tests do not require API keys or personal paths.
 
 ## Drive API (Linux)
 
-The Linux runner defaults to `P03_DRIVE_BACKEND=api`. It writes the summary into the existing `YT_summary/source` folder, creates/uses `YT_summary/transcripts/` for the transcript and metadata JSON, and only marks a video successful after Drive metadata readback matches the uploaded bytes. VTT files stay in each job workspace and are removed when verified processing completes. The systemd user units are in `deploy/systemd/`; install is an operator action.
+The Linux runner defaults to `P03_DRIVE_BACKEND=api`. It writes the summary into the existing `YT_summary/source` folder and uses the existing `YT_summary/transcripts/` folder for the transcript and metadata JSON, and only marks a video successful after Drive metadata readback matches the uploaded bytes. VTT files stay in each job workspace and are removed when verified processing completes. The systemd user units are in `deploy/systemd/`; install is an operator action.
 
 Set `P03_DRIVE_TOKEN_FILE` to the user OAuth token file. The token is refreshed in memory and is not written back.
 
-## Optional Drive Desktop sync
+## Legacy Drive Desktop compatibility
 
-When `P03_DRIVE_SYNC_ENABLED=1` and `P03_DRIVE_SYNC_ROOT` points to a local Google Drive Desktop `YT_summary` folder, finalized Markdown is copied to `source/` with an idempotent manifest. See [docs/DRIVE_SYNC.md](docs/DRIVE_SYNC.md).
+The API sink is the canonical P03 writer. Desktop sync is legacy-only and must not run as a second producer: it requires separate operator authorization, an explicit verified mount, and the existing writer fence. A path or configuration flag does not grant authority. See [docs/DRIVE_SYNC.md](docs/DRIVE_SYNC.md) and the bounded private locator export in [docs/P03_BINDING.md](docs/P03_BINDING.md).
 
 ## License / reuse
 
@@ -106,4 +106,4 @@ Source is published for reference. **No license grant is included** unless a `LI
 - [docs/PROJECT.md](docs/PROJECT.md) — pipeline reference
 - [docs/YOUTUBE_API_SETUP.md](docs/YOUTUBE_API_SETUP.md) — API key setup
 - [docs/LAUNCHD.md](docs/LAUNCHD.md) — macOS scheduling
-- [docs/DRIVE_SYNC.md](docs/DRIVE_SYNC.md) — optional Google Drive Desktop sync
+- [docs/DRIVE_SYNC.md](docs/DRIVE_SYNC.md) — legacy-only Google Drive Desktop compatibility and writer fence
