@@ -37,6 +37,11 @@ class DownloadAdmissionLimiter:
                 time.sleep(sleep_s)
             self._last_admit = time.time()
 
+    def remaining_extended_block(self) -> float:
+        """Return the enforced cooldown without sleeping or admitting work."""
+        with self._lock:
+            return max(0.0, self._extended_block_until - time.time())
+
     def record_success(self) -> None:
         with self._lock:
             self._consecutive_failures = 0

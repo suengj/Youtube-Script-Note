@@ -148,3 +148,56 @@ def test_under_budget_sequential_run_tracks_zero_based_remaining(budget_run, mon
     main.process_videos(config)
 
     assert remaining_values == [1, 0]
+
+
+def test_active_backoff_cannot_claim_work_past_batch_budget(budget_run, monkeypatch, caplog):
+    config, sink, cleanup_calls = budget_run
+    monkeypatch.setattr(main.time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(main.DownloadAdmissionLimiter, "remaining_extended_block", lambda self: 90.0)
+    monkeypatch.setattr(_Claims, "try_claim", lambda *_args, **_kwargs: pytest.fail("claimed deferred video"),
+                        raising=False)
+
+    main.process_videos(config)
+
+    assert cleanup_calls
+    record, starting = sink.records[-1]
+    assert not starting
+    assert record["batch_completed"] is True
+    assert "run_budget_reached" in record["incomplete_reason"]
+    assert record["source_counts"]["unresolved"] >= 2
+    assert "budget reached: processed 0, remaining 2" in caplog.text
+
+
+def test_post_video_backoff_does_not_sleep_past_batch_budget(budget_run, monkeypatch):
+    from pipeline_models import VideoProcessResult
+
+    config, sink, _ = budget_run
+    config.update(MIN_WAIT_BETWEEN_VIDEOS=90, MAX_WAIT_BETWEEN_VIDEOS=90)
+    now = [0.0]
+    sleep_calls = []
+    attempted = []
+
+    def sleep(duration):
+        sleep_calls.append(duration)
+        now[0] += duration
+
+    def attempt(**kwargs):
+        url = kwargs["v_url"]
+        attempted.append(url)
+        return VideoProcessResult(
+            video_id=url.rsplit("/", 1)[-1], source_url=url,
+            status="download_failed", retryable=True, error_message="HTTP Error 429",
+        )
+
+    monkeypatch.setattr(main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(main.time, "sleep", sleep)
+    monkeypatch.setattr(_Writer, "apply", lambda *_args, **_kwargs: None, raising=False)
+    monkeypatch.setattr(_Claims, "try_claim", lambda *_args, **_kwargs: True, raising=False)
+    monkeypatch.setattr(_Claims, "release", lambda *_args: None, raising=False)
+    monkeypatch.setattr(main, "process_single_video", attempt)
+
+    main.process_videos(config)
+
+    assert len(attempted) == 1
+    assert sleep_calls == [60.0]
+    assert "run_budget_reached" in sink.records[-1][0]["incomplete_reason"]
