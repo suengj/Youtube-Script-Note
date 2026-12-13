@@ -2749,6 +2749,14 @@ def process_videos(config: dict):
         else:
             inventory_counts["unresolved"] += 1
 
+    def _remaining_run_budget():
+        return max(0.0, run_budget_seconds - (time.monotonic() - run_started_monotonic))
+
+    def _pause_between_videos(seconds):
+        remaining = _remaining_run_budget()
+        if remaining > 0 and seconds > 0:
+            time.sleep(min(seconds, remaining))
+
     def _finalize_result(result: VideoProcessResult, v_url: str, claim_vid: str, i: int, pbar) -> None:
         nonlocal output_df, crawl_queue_df, consecutive_failures, counter, last_success_time, api_storage_failure
         if result.video_id in {vid for vid, _, _ in manual_urls} and result.status == "success" and not result.metadata_updates.get("drive_verified"):
@@ -2829,15 +2837,15 @@ def process_videos(config: dict):
                 sleep_time = random.uniform(min_wait, max_wait)
                 if consecutive_failures > 0:
                     sleep_time *= failure_multiplier
-                time.sleep(sleep_time)
+                _pause_between_videos(sleep_time)
                 if counter % extended_interval == 0:
-                    time.sleep(extended_duration)
+                    _pause_between_videos(extended_duration)
             elif status in ("already_existed", "live_scheduled", "video_unavailable", "skipped_auto_subs_only"):
-                time.sleep(random.uniform(min_wait, max_wait))
+                _pause_between_videos(random.uniform(min_wait, max_wait))
             elif failure_needs_long_cooldown(status, error_msg):
-                time.sleep(random.uniform(min_wait * failure_multiplier, max_wait * failure_multiplier))
+                _pause_between_videos(random.uniform(min_wait * failure_multiplier, max_wait * failure_multiplier))
             else:
-                time.sleep(random.uniform(min_wait, max_wait))
+                _pause_between_videos(random.uniform(min_wait, max_wait))
 
     def _worker_run(worker_idx: int, v_url: str, video_config: dict, claim_vid: str) -> VideoProcessResult:
         wid = f"w{worker_idx}"
@@ -2869,10 +2877,11 @@ def process_videos(config: dict):
     picked_videos = 0
     budget_stopped = False
 
-    def _stop_for_run_budget(remaining):
+    def _stop_for_run_budget(remaining, *, cooldown=0.0):
         nonlocal budget_stopped
-        if not budget_stopped and time.monotonic() - run_started_monotonic > run_budget_seconds:
+        if not budget_stopped and cooldown >= _remaining_run_budget():
             budget_stopped = True
+            inventory_incomplete_reasons.add("run_budget_reached")
             logger.info("budget reached: processed %d, remaining %d", picked_videos, remaining)
         return budget_stopped
 
@@ -2880,16 +2889,17 @@ def process_videos(config: dict):
         if video_workers <= 1:
             next_pos = 0
             while next_pos < len(url_list):
-                if _stop_for_run_budget(len(url_list) - next_pos):
+                if consecutive_failures >= max_consecutive_failures:
+                    download_limiter.set_extended_block(extended_duration * failure_multiplier)
+                    consecutive_failures = 0
+                if _stop_for_run_budget(len(url_list) - next_pos,
+                                        cooldown=download_limiter.remaining_extended_block()):
                     break
                 i, v_url = next_pos, url_list[next_pos]
                 next_pos += 1
                 picked_videos += 1
                 counter += 1
                 pbar.set_description(f"Processing: {v_url[:50]}...")
-                if consecutive_failures >= max_consecutive_failures:
-                    download_limiter.set_extended_block(extended_duration * failure_multiplier)
-                    consecutive_failures = 0
                 video_config = _video_config_for_url(v_url)
                 claim_vid = _claim_vid_for_url(v_url)
                 if claim_vid and not claim_mgr.try_claim(
