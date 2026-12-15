@@ -10,6 +10,7 @@ import stat
 import tempfile
 import threading
 import time
+from copy import deepcopy
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -190,9 +191,9 @@ class DriveApiSink:
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: invalid reference input")
         if reference_path:
             binding_reference = _load_binding_export(reference_path)
-        self._binding = binding
+        self._binding = deepcopy(binding)
         if binding is not None:
-            self._verify_binding(binding, root_parent_id, service, binding_reference)
+            self._verify_binding(self._binding, root_parent_id, service, binding_reference)
         elif binding_reference is not None:
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: reference without locator")
         else:
@@ -354,7 +355,7 @@ class DriveApiSink:
                     media = MediaIoBaseUpload(io.BytesIO(payload), mimetype="application/yaml", resumable=False)
                     self._drive.files().update(
                         fileId=self.manifest_file_id,
-                        body={"name": "manifest.yaml"},
+                        body={},
                         media_body=media,
                         fields="id,headRevisionId,md5Checksum",
                         supportsAllDrives=True,
@@ -988,6 +989,16 @@ class DriveApiSink:
             except (ValueError, TypeError, UnicodeError):
                 pass
         meta_data = json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
+        if self._binding is not None:
+            try:
+                folder = self._drive.files().get(fileId=transcripts_id, fields="id,mimeType,trashed",
+                                                 supportsAllDrives=True).execute()
+                if (not isinstance(folder, dict) or folder.get("id") != transcripts_id or
+                        folder.get("trashed") is True or
+                        folder.get("mimeType") != "application/vnd.google-apps.folder"):
+                    raise ValueError("invalid transcripts folder")
+            except Exception as exc:
+                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: bound transcripts unavailable") from exc
         summary_meta = self._upload(self.source_folder_id, summary_name, summary, video_id, "summary", "text/markdown", input_revision)
         transcript_meta = self._upload(transcripts_id, transcript_name, transcript, video_id, "transcript", "text/markdown", input_revision)
         meta_meta = self._upload(transcripts_id, meta_name, meta_data, video_id, "metadata", "application/json", input_revision)

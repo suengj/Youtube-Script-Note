@@ -166,6 +166,64 @@ def _upload_args():
                 metadata={'provider': 'fake'}, video_id='abcdefghijk')
 
 
+def _bound_api_fixture(monkeypatch):
+    from drive_api_sink import SOURCE_FOLDER_ID, SUMMARY_FOLDER_ID, MANIFEST_FILE_ID
+    drive = _api_fixture(monkeypatch)
+    folder = 'application/vnd.google-apps.folder'
+    for fid in (SOURCE_FOLDER_ID, SUMMARY_FOLDER_ID):
+        drive.items[fid] = {'id': fid, 'mimeType': folder}
+    drive.items['index'] = {'id': 'index', 'mimeType': 'application/json'}
+    binding = {'version': 'p0-v2', 'binding_id': 'p03-sources', 'root_name': 'YouTube',
+               'root_id': SUMMARY_FOLDER_ID, 'source_id': SOURCE_FOLDER_ID,
+               'transcripts_id': 'transcripts-folder', 'manifest_id': MANIFEST_FILE_ID, 'index_id': 'index'}
+    return drive, binding
+
+
+def test_binding_snapshot_keeps_original_transcripts_destination(monkeypatch):
+    drive, binding = _bound_api_fixture(monkeypatch)
+    sink = DriveApiSink(drive, binding=binding)
+    binding['transcripts_id'] = 'replacement'
+    result = sink.upload_video(**_upload_args())
+    assert result['transcripts_folder_id'] == 'transcripts-folder'
+    assert drive.items[result['transcript']['id']]['parents'] == ['transcripts-folder']
+
+
+@pytest.mark.parametrize('failure', ['trashed', 'wrong_id', 'wrong_type', 'missing'])
+def test_bound_transcripts_rechecked_before_any_write(failure, monkeypatch):
+    drive, binding = _bound_api_fixture(monkeypatch)
+    sink = DriveApiSink(drive, binding=binding)
+    if failure == 'trashed':
+        drive.items['transcripts-folder']['trashed'] = True
+    elif failure == 'wrong_id':
+        drive.items['transcripts-folder']['id'] = 'wrong'
+    elif failure == 'wrong_type':
+        drive.items['transcripts-folder']['mimeType'] = 'text/plain'
+    else:
+        del drive.items['transcripts-folder']
+    writes = []
+    drive.create = lambda **kwargs: writes.append(('create', kwargs))
+    drive.update = lambda **kwargs: writes.append(('update', kwargs))
+    with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED: bound transcripts unavailable'):
+        sink.upload_video(**_upload_args())
+    assert writes == []
+
+
+def test_upload_preserves_renamed_manifest(monkeypatch):
+    from drive_api_sink import MANIFEST_FILE_ID
+    drive = _api_fixture(monkeypatch)
+    drive.items[MANIFEST_FILE_ID]['name'] = 'renamed.yaml'
+    updates = []
+    original_update = drive.update
+    def capture(**kwargs):
+        if kwargs['fileId'] == MANIFEST_FILE_ID:
+            updates.append(kwargs.get('body') or {})
+        return original_update(**kwargs)
+    drive.update = capture
+    DriveApiSink(drive).upload_video(**_upload_args())
+    assert updates and all('name' not in body for body in updates)
+    assert drive.items[MANIFEST_FILE_ID]['name'] == 'renamed.yaml'
+
+
 def test_identical_video_retry_does_not_update_or_change_metadata(monkeypatch):
     drive = _api_fixture(monkeypatch)
     sink = DriveApiSink(drive)
