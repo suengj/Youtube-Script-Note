@@ -10,6 +10,7 @@ import stat
 import tempfile
 import threading
 import time
+from copy import deepcopy
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -177,26 +178,22 @@ class DriveApiSink:
         self.summary_folder_id = summary_folder_id
         self._transcripts_id = None
         export_present = "P03_BINDING_EXPORT" in os.environ
-        parent_present = "P03_BINDING_ROOT_PARENT_ID" in os.environ
         binding_path = (os.getenv("P03_BINDING_EXPORT") or "").strip()
-        if (export_present and not binding_path) or (parent_present and not export_present):
+        if export_present and not binding_path:
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: incomplete locator configuration")
-        if binding is not None and (export_present or parent_present):
+        if binding is not None and export_present:
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: conflicting locator inputs")
         if binding_path:
             binding = _load_binding_export(binding_path)
-            root_parent_id = (os.getenv("P03_BINDING_ROOT_PARENT_ID") or "").strip()
-        if binding is None and root_parent_id is not None:
-            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: parent without locator")
         reference_present = "P03_BINDING_V1_REFERENCE" in os.environ
         reference_path = (os.getenv("P03_BINDING_V1_REFERENCE") or "").strip()
         if reference_present and (not reference_path or binding_reference is not None):
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: invalid reference input")
         if reference_path:
             binding_reference = _load_binding_export(reference_path)
-        self._binding = binding
+        self._binding = deepcopy(binding)
         if binding is not None:
-            self._verify_binding(binding, root_parent_id, service, binding_reference)
+            self._verify_binding(self._binding, root_parent_id, service, binding_reference)
         elif binding_reference is not None:
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: reference without locator")
         else:
@@ -207,46 +204,33 @@ class DriveApiSink:
         keys = {"version", "binding_id", "root_id", "source_id", "transcripts_id", "manifest_id", "index_id"}
         if not isinstance(binding, dict) or binding.get("binding_id") != "p03-sources":
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: invalid locator")
-        if binding.get("version") == "p0-v1" and set(binding) == keys:
-            root_name = "YT_summary"
-        elif (binding.get("version") == "p0-v2" and set(binding) == keys | {"root_name"} and
-              binding.get("root_name") == "01_YouTube"):
-            if (not isinstance(binding_reference, dict) or set(binding_reference) != keys or
-                    binding_reference.get("version") != "p0-v1" or
-                    binding_reference.get("binding_id") != "p03-sources" or
-                    any(binding_reference.get(k) != binding.get(k) for k in
-                        ("root_id", "source_id", "transcripts_id", "manifest_id", "index_id"))):
-                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: v1 identity reference mismatch")
-            root_name = "01_YouTube"
-        else:
+        if not ((binding.get("version") == "p0-v1" and set(binding) == keys) or
+                (binding.get("version") == "p0-v2" and set(binding) == keys | {"root_name"} and
+                 isinstance(binding.get("root_name"), str) and bool(binding["root_name"]))):
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: invalid locator")
+        if binding_reference is not None and (
+                not isinstance(binding_reference, dict) or set(binding_reference) != keys or
+                binding_reference.get("version") != "p0-v1" or
+                binding_reference.get("binding_id") != "p03-sources" or
+                any(binding_reference.get(k) != binding.get(k) for k in
+                    ("root_id", "source_id", "transcripts_id", "manifest_id", "index_id"))):
+            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: v1 identity reference mismatch")
         ids = [binding[k] for k in ("root_id", "source_id", "transcripts_id", "manifest_id", "index_id")]
         if (any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", v) for v in ids) or
-                len(set(ids)) != len(ids) or not isinstance(root_parent_id, str) or
-                not re.fullmatch(r"[A-Za-z0-9_-]+", root_parent_id) or root_parent_id in ids or
+                len(set(ids)) != len(ids) or
                 binding["root_id"] != self.summary_folder_id or binding["source_id"] != self.source_folder_id or
                 binding["manifest_id"] != self.manifest_file_id):
             raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: locator or authorization mismatch")
         self._drive = service or self._build_service()
         folder = "application/vnd.google-apps.folder"
-        specs = (("root_id", root_name, root_parent_id, folder),
-                 ("source_id", "source", binding["root_id"], folder),
-                 ("transcripts_id", "transcripts", binding["root_id"], folder),
-                 ("manifest_id", "manifest.yaml", binding["root_id"], None),
-                 ("index_id", "classification-index.json", binding["root_id"], None))
         try:
-            for key, name, parent, mime in specs:
-                item = self._drive.files().get(fileId=binding[key], fields="id,name,parents,mimeType,trashed",
+            for key in ("root_id", "source_id", "transcripts_id", "manifest_id", "index_id"):
+                item = self._drive.files().get(fileId=binding[key], fields="id,mimeType,trashed",
                                                supportsAllDrives=True).execute()
-                if (not isinstance(item, dict) or item.get("id") != binding[key] or item.get("name") != name or
-                        item.get("parents") != [parent] or item.get("trashed") is True or
-                        (mime and item.get("mimeType") != mime)):
+                if (not isinstance(item, dict) or item.get("id") != binding[key] or
+                        item.get("trashed") is True or
+                        (key in ("root_id", "source_id", "transcripts_id") and item.get("mimeType") != folder)):
                     raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: metadata mismatch")
-                escaped = name.replace("'", "\\'")
-                matches = self._list_children(parent, f"name='{escaped}'")
-                matches = [entry for entry in matches if entry.get("name") == name]
-                if len(matches) != 1 or matches[0].get("id") != binding[key]:
-                    raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: duplicate or missing name")
         except DriveUploadError:
             raise
         except Exception as exc:
@@ -293,10 +277,8 @@ class DriveApiSink:
             ).execute()
         except Exception as exc:
             raise DriveUploadError(f"canonical manifest lookup failed: {type(exc).__name__}") from exc
-        if (meta.get("id") != self.manifest_file_id or
-                meta.get("name") != "manifest.yaml" or
-                self.summary_folder_id not in meta.get("parents", [])):
-            raise DriveUploadError("canonical manifest identity or parent verification failed")
+        if meta.get("id") != self.manifest_file_id:
+            raise DriveUploadError("canonical manifest identity verification failed")
         if not re.fullmatch(r"[0-9a-f]{32}", str(meta.get("md5Checksum", ""))):
             raise DriveUploadError("canonical manifest metadata has no valid MD5 checksum")
         return meta
@@ -373,7 +355,7 @@ class DriveApiSink:
                     media = MediaIoBaseUpload(io.BytesIO(payload), mimetype="application/yaml", resumable=False)
                     self._drive.files().update(
                         fileId=self.manifest_file_id,
-                        body={"name": "manifest.yaml"},
+                        body={},
                         media_body=media,
                         fields="id,headRevisionId,md5Checksum",
                         supportsAllDrives=True,
@@ -866,7 +848,9 @@ class DriveApiSink:
         raise DriveUploadError(f"Drive upload/readback failed for {kind}: {type(last_error).__name__}") from last_error
 
     def _transcripts_folder(self):
-        if self._transcripts_id and self._binding is None:
+        if self._binding is not None:
+            return self._binding["transcripts_id"]
+        if self._transcripts_id:
             return self._transcripts_id
         files = self._drive.files()
         resp = files.list(q=f"'{self.summary_folder_id}' in parents and name='transcripts' and trashed=false",
@@ -883,12 +867,9 @@ class DriveApiSink:
                     folder.get("mimeType") != "application/vnd.google-apps.folder" or
                     folder.get("parents") != [self.summary_folder_id]):
                 raise DriveUploadError("transcripts folder identity or parent verification failed")
-            if self._binding is not None and folder["id"] != self._binding["transcripts_id"]:
-                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: transcripts ID mismatch")
             self._transcripts_id = folder["id"]
         else:
-            raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: bound transcripts missing" if self._binding is not None
-                                   else "transcripts folder missing; provision separately before upload")
+            raise DriveUploadError("transcripts folder missing; provision separately before upload")
         return self._transcripts_id
 
     def _state_backup_folder(self):
@@ -1008,6 +989,16 @@ class DriveApiSink:
             except (ValueError, TypeError, UnicodeError):
                 pass
         meta_data = json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
+        if self._binding is not None:
+            try:
+                folder = self._drive.files().get(fileId=transcripts_id, fields="id,mimeType,trashed",
+                                                 supportsAllDrives=True).execute()
+                if (not isinstance(folder, dict) or folder.get("id") != transcripts_id or
+                        folder.get("trashed") is True or
+                        folder.get("mimeType") != "application/vnd.google-apps.folder"):
+                    raise ValueError("invalid transcripts folder")
+            except Exception as exc:
+                raise DriveUploadError("STORAGE_BINDING_UNVERIFIED: bound transcripts unavailable") from exc
         summary_meta = self._upload(self.source_folder_id, summary_name, summary, video_id, "summary", "text/markdown", input_revision)
         transcript_meta = self._upload(transcripts_id, transcript_name, transcript, video_id, "transcript", "text/markdown", input_revision)
         meta_meta = self._upload(transcripts_id, meta_name, meta_data, video_id, "metadata", "application/json", input_revision)

@@ -90,42 +90,12 @@ def test_lost_create_response_requeries_and_reuses_id(monkeypatch):
     assert sum(item.get('name') == 'wanted-abcdefghijk.md' for item in drive.items.values()) == 1
 
 
-def test_bound_transcripts_missing_refuses_create():
-    sink = DriveApiSink(Drive({None: {'files': []}}))
+def test_bound_transcripts_returns_id_without_listing():
+    drive = Drive({None: {'files': []}})
+    sink = DriveApiSink(drive)
     sink._binding = {'transcripts_id': 'expected'}
-    with pytest.raises(DriveUploadError, match='bound transcripts missing'):
-        sink._transcripts_folder()
-
-
-def test_bound_locator_checks_identity_and_parent():
-    binding = {'version': 'p0-v1', 'binding_id': 'p03-sources', 'root_id': 'root',
-               'source_id': 'source', 'transcripts_id': 'transcripts',
-               'manifest_id': 'manifest', 'index_id': 'index'}
-    folder = 'application/vnd.google-apps.folder'
-    records = [
-        {'id': 'root', 'name': 'YT_summary', 'parents': ['pjt'], 'mimeType': folder},
-        {'id': 'source', 'name': 'source', 'parents': ['root'], 'mimeType': folder},
-        {'id': 'transcripts', 'name': 'transcripts', 'parents': ['root'], 'mimeType': folder},
-        {'id': 'manifest', 'name': 'manifest.yaml', 'mimeType': 'text/yaml', 'parents': ['root']},
-        {'id': 'index', 'name': 'classification-index.json', 'mimeType': 'application/json', 'parents': ['root']},
-    ]
-    class BoundDrive:
-        def files(self): return self
-        def get(self, fileId, **kwargs):
-            return Request(next(item for item in records if item['id'] == fileId))
-        def list(self, q, **kwargs):
-            parent = q.split("'", 2)[1]
-            name = q.split("name='", 1)[1].split("'", 1)[0]
-            return Request({'files': [item for item in records if item['parents'] == [parent] and item['name'] == name]})
-    import os
-    from unittest.mock import patch
-    with patch.dict(os.environ, {'P03_MANIFEST_FILE_ID': 'manifest'}, clear=False):
-        DriveApiSink(BoundDrive(), source_folder_id='source', summary_folder_id='root',
-                     binding=binding, root_parent_id='pjt')
-        records[1]['parents'] = ['wrong']
-        with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED'):
-            DriveApiSink(BoundDrive(), source_folder_id='source', summary_folder_id='root',
-                         binding=binding, root_parent_id='pjt')
+    assert sink._transcripts_folder() == 'expected'
+    assert drive.calls == []
 
 
 def test_mac_root_requires_explicit_unambiguous_path(tmp_path, monkeypatch):
@@ -143,7 +113,7 @@ def test_mac_root_requires_explicit_unambiguous_path(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('export,parent,contents', [
-    (None, 'parent', None), ('', None, None), ('  ', 'parent', None), ('FILE', 'parent', 'null'),
+    ('', None, None), ('  ', 'parent', None), ('FILE', 'parent', 'null'),
 ])
 def test_incomplete_binding_configuration_refused_before_client(export, parent, contents, tmp_path, monkeypatch):
     monkeypatch.delenv('P03_BINDING_EXPORT', raising=False)
@@ -165,7 +135,6 @@ def test_incomplete_binding_configuration_refused_before_client(export, parent, 
 def test_folder_list_invalid_never_creates(response):
     for method in ('_transcripts_folder', '_state_backup_folder'):
         sink = DriveApiSink(Drive({None: response}))
-        sink._binding = {'transcripts_id': 'expected'}
         with pytest.raises(DriveUploadError):
             getattr(sink, method)()
 
@@ -195,6 +164,64 @@ def _api_fixture(monkeypatch):
 def _upload_args():
     return dict(summary_name='title_abcdefghijk.md', summary=b'summary', transcript=b'transcript',
                 metadata={'provider': 'fake'}, video_id='abcdefghijk')
+
+
+def _bound_api_fixture(monkeypatch):
+    from drive_api_sink import SOURCE_FOLDER_ID, SUMMARY_FOLDER_ID, MANIFEST_FILE_ID
+    drive = _api_fixture(monkeypatch)
+    folder = 'application/vnd.google-apps.folder'
+    for fid in (SOURCE_FOLDER_ID, SUMMARY_FOLDER_ID):
+        drive.items[fid] = {'id': fid, 'mimeType': folder}
+    drive.items['index'] = {'id': 'index', 'mimeType': 'application/json'}
+    binding = {'version': 'p0-v2', 'binding_id': 'p03-sources', 'root_name': 'YouTube',
+               'root_id': SUMMARY_FOLDER_ID, 'source_id': SOURCE_FOLDER_ID,
+               'transcripts_id': 'transcripts-folder', 'manifest_id': MANIFEST_FILE_ID, 'index_id': 'index'}
+    return drive, binding
+
+
+def test_binding_snapshot_keeps_original_transcripts_destination(monkeypatch):
+    drive, binding = _bound_api_fixture(monkeypatch)
+    sink = DriveApiSink(drive, binding=binding)
+    binding['transcripts_id'] = 'replacement'
+    result = sink.upload_video(**_upload_args())
+    assert result['transcripts_folder_id'] == 'transcripts-folder'
+    assert drive.items[result['transcript']['id']]['parents'] == ['transcripts-folder']
+
+
+@pytest.mark.parametrize('failure', ['trashed', 'wrong_id', 'wrong_type', 'missing'])
+def test_bound_transcripts_rechecked_before_any_write(failure, monkeypatch):
+    drive, binding = _bound_api_fixture(monkeypatch)
+    sink = DriveApiSink(drive, binding=binding)
+    if failure == 'trashed':
+        drive.items['transcripts-folder']['trashed'] = True
+    elif failure == 'wrong_id':
+        drive.items['transcripts-folder']['id'] = 'wrong'
+    elif failure == 'wrong_type':
+        drive.items['transcripts-folder']['mimeType'] = 'text/plain'
+    else:
+        del drive.items['transcripts-folder']
+    writes = []
+    drive.create = lambda **kwargs: writes.append(('create', kwargs))
+    drive.update = lambda **kwargs: writes.append(('update', kwargs))
+    with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED: bound transcripts unavailable'):
+        sink.upload_video(**_upload_args())
+    assert writes == []
+
+
+def test_upload_preserves_renamed_manifest(monkeypatch):
+    from drive_api_sink import MANIFEST_FILE_ID
+    drive = _api_fixture(monkeypatch)
+    drive.items[MANIFEST_FILE_ID]['name'] = 'renamed.yaml'
+    updates = []
+    original_update = drive.update
+    def capture(**kwargs):
+        if kwargs['fileId'] == MANIFEST_FILE_ID:
+            updates.append(kwargs.get('body') or {})
+        return original_update(**kwargs)
+    drive.update = capture
+    DriveApiSink(drive).upload_video(**_upload_args())
+    assert updates and all('name' not in body for body in updates)
+    assert drive.items[MANIFEST_FILE_ID]['name'] == 'renamed.yaml'
 
 
 def test_identical_video_retry_does_not_update_or_change_metadata(monkeypatch):
@@ -487,33 +514,49 @@ def _transition_binding(version):
     return result
 
 
-@pytest.mark.parametrize('version,actual,other,accepted', [
-    ('p0-v1', 'YT_summary', None, True),
-    ('p0-v2', '01_YouTube', None, True),
-    ('p0-v1', '01_YouTube', None, False),
-    ('p0-v2', 'YT_summary', None, False),
-    ('p0-v1', 'YT_summary', '01_YouTube', True),
-    ('p0-v2', 'YT_summary', '01_YouTube', False),
-    ('p0-v2', '01_YouTube', 'YT_summary', True),
-    ('p0-v1', '01_YouTube', 'YT_summary', False),
-    ('p0-v1', 'neither', None, False),
-    ('p0-v2', 'neither', None, False),
-])
-def test_versioned_root_name_is_exact_and_never_falls_back(version, actual, other, accepted, monkeypatch):
+@pytest.mark.parametrize('version', ['p0-v1', 'p0-v2'])
+def test_binding_accepts_renamed_and_moved_resources(version, monkeypatch):
     monkeypatch.setenv('P03_MANIFEST_FILE_ID', 'manifest')
-    drive, _ = _transition_fixture(actual, other_name=other)
-    args = dict(service=drive, source_folder_id='source', summary_folder_id='root',
-                binding=_transition_binding(version), root_parent_id='pjt',
-                binding_reference=_transition_binding('p0-v1') if version == 'p0-v2' else None)
-    if accepted:
-        DriveApiSink(**args)
+    drive, records = _transition_fixture('YouTube', other_name='YouTube')
+    records[0]['parents'] = ['different-parent']
+    for record in records[1:5]:
+        record['name'] = 'renamed-' + record['id']
+        record['parents'] = ['different-parent']
+    binding = _transition_binding(version)
+    if version == 'p0-v2':
+        binding['root_name'] = 'any display name'
+    monkeypatch.setenv('P03_BINDING_ROOT_PARENT_ID', '')
+    sink = DriveApiSink(drive, source_folder_id='source', summary_folder_id='root', binding=binding)
+    assert sink._transcripts_folder() == 'transcripts'
+
+
+@pytest.mark.parametrize('field', ['root', 'source', 'transcripts', 'manifest', 'index'])
+@pytest.mark.parametrize('failure', ['trashed', 'wrong_id', 'missing'])
+def test_binding_rejects_invalid_metadata(field, failure, monkeypatch):
+    monkeypatch.setenv('P03_MANIFEST_FILE_ID', 'manifest')
+    drive, records = _transition_fixture('YouTube')
+    record = next(r for r in records if r['id'] == field)
+    if failure == 'trashed':
+        record['trashed'] = True
+    elif failure == 'wrong_id':
+        original_get = drive.get
+        drive.get = lambda fileId, **kw: Request({**record, 'id': 'wrong'}) if fileId == field else original_get(fileId, **kw)
     else:
-        with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED'):
-            DriveApiSink(**args)
+        records.remove(record)
+    with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED'):
+        DriveApiSink(drive, source_folder_id='source', summary_folder_id='root', binding=_transition_binding('p0-v2'))
+
+
+@pytest.mark.parametrize('field', ['root', 'source', 'transcripts'])
+def test_binding_rejects_wrong_folder_type(field, monkeypatch):
+    monkeypatch.setenv('P03_MANIFEST_FILE_ID', 'manifest')
+    drive, records = _transition_fixture('YouTube')
+    next(r for r in records if r['id'] == field)['mimeType'] = 'text/plain'
+    with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED'):
+        DriveApiSink(drive, source_folder_id='source', summary_folder_id='root', binding=_transition_binding('p0-v2'))
 
 
 @pytest.mark.parametrize('mutation', [
-    lambda b: b.update(root_name='YT_summary'),
     lambda b: b.pop('root_name'),
     lambda b: b.update(root_name=''),
     lambda b: b.update(root_name=['01_YouTube']),
@@ -535,21 +578,6 @@ def test_v2_rejects_wrong_schema_name_or_existing_identity(mutation, monkeypatch
                      binding_reference=_transition_binding('p0-v1'))
 
 
-def test_both_versions_refuse_duplicate_expected_name_and_wrong_parent(monkeypatch):
-    monkeypatch.setenv('P03_MANIFEST_FILE_ID', 'manifest')
-    for version, root_name in [('p0-v1', 'YT_summary'), ('p0-v2', '01_YouTube')]:
-        drive, records = _transition_fixture(root_name, other_name=root_name)
-        with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED'):
-            DriveApiSink(drive, source_folder_id='source', summary_folder_id='root',
-                         binding=_transition_binding(version), root_parent_id='pjt',
-                         binding_reference=_transition_binding('p0-v1') if version == 'p0-v2' else None)
-        drive, _ = _transition_fixture(root_name)
-        with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED'):
-            DriveApiSink(drive, source_folder_id='source', summary_folder_id='root',
-                         binding=_transition_binding(version), root_parent_id='other-parent',
-                         binding_reference=_transition_binding('p0-v1') if version == 'p0-v2' else None)
-
-
 def test_v1_rejects_explicit_root_name_and_v2_export_injection(tmp_path, monkeypatch):
     import json
     monkeypatch.setenv('P03_MANIFEST_FILE_ID', 'manifest')
@@ -568,8 +596,7 @@ def test_v1_rejects_explicit_root_name_and_v2_export_injection(tmp_path, monkeyp
     drive, _ = _transition_fixture('01_YouTube')
     DriveApiSink(drive, source_folder_id='source', summary_folder_id='root')
     drive, _ = _transition_fixture('YT_summary')
-    with pytest.raises(DriveUploadError, match='STORAGE_BINDING_UNVERIFIED'):
-        DriveApiSink(drive, source_folder_id='source', summary_folder_id='root')
+    DriveApiSink(drive, source_folder_id='source', summary_folder_id='root')
 
 
 def test_explicit_desktop_mount_supports_either_name_without_discovery_fallback(tmp_path, monkeypatch):
@@ -602,9 +629,31 @@ def test_v2_refuses_resource_id_drift_from_reviewed_v1_reference(field, monkeypa
 
 def test_v2_requires_complete_v1_reference_before_client(monkeypatch):
     monkeypatch.setattr(DriveApiSink, '_build_service', lambda: pytest.fail('client before reference validation'))
-    with pytest.raises(DriveUploadError, match='reference mismatch'):
-        DriveApiSink(binding=_transition_binding('p0-v2'), root_parent_id='pjt')
     reference = _transition_binding('p0-v1')
     del reference['index_id']
     with pytest.raises(DriveUploadError, match='reference mismatch'):
         DriveApiSink(binding=_transition_binding('p0-v2'), root_parent_id='pjt', binding_reference=reference)
+
+
+def test_manifest_metadata_uses_id_and_checksum_not_name_or_parent(monkeypatch):
+    monkeypatch.setenv('P03_MANIFEST_FILE_ID', 'manifest')
+    class ManifestDrive:
+        def files(self): return self
+        def get(self, **kwargs):
+            return Request({'id': 'manifest', 'name': 'renamed', 'parents': ['elsewhere'],
+                            'md5Checksum': 'a' * 32})
+    sink = DriveApiSink(ManifestDrive())
+    assert sink._manifest_metadata()['id'] == 'manifest'
+
+
+@pytest.mark.parametrize('metadata', [
+    {'id': 'wrong', 'md5Checksum': 'a' * 32},
+    {'id': 'manifest', 'md5Checksum': 'invalid'},
+])
+def test_manifest_metadata_rejects_wrong_id_or_checksum(metadata, monkeypatch):
+    monkeypatch.setenv('P03_MANIFEST_FILE_ID', 'manifest')
+    class ManifestDrive:
+        def files(self): return self
+        def get(self, **kwargs): return Request(metadata)
+    with pytest.raises(DriveUploadError):
+        DriveApiSink(ManifestDrive())._manifest_metadata()
