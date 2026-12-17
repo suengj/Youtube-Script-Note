@@ -30,6 +30,7 @@ try:
     os.chdir(_PROJECT_ROOT)
 except OSError:
     pass  # launchd may lack Documents TCC; imports use __file__ dir via sys.path[0]
+from models_registry import resolve
 from config import (
     APP_VERSION,
     apply_work_path_scratch_env,
@@ -576,16 +577,16 @@ def load_config() -> dict:
         'XAI_API_KEY': os.getenv('XAI_API_KEY'),
         'OPENROUTER_API_KEY': os.getenv('OPENROUTER_API_KEY', '').strip(),
         'MAIN_LLM_PROVIDER': os.getenv('MAIN_LLM_PROVIDER', 'openai').strip().lower(),
-        'MAIN_LLM_MODEL': os.getenv('MAIN_LLM_MODEL', 'gpt-5-mini-2025-08-07').strip(),
-        'DIRECT_LLM_MODEL': os.getenv('DIRECT_LLM_MODEL', 'gpt-6-luna').strip(),
-        'LLM_PIPELINE_MODE': os.getenv('LLM_PIPELINE_MODE', 'legacy_two_stage').strip().lower(),
-        'DIRECT_LLM_REASONING_EFFORT': os.getenv('DIRECT_LLM_REASONING_EFFORT', 'medium').strip().lower(),
-        'DIRECT_MAX_INPUT_TOKENS': int(os.getenv('DIRECT_MAX_INPUT_TOKENS', '200000')),
-        'DIRECT_MAX_OUTPUT_TOKENS': int(os.getenv('DIRECT_MAX_OUTPUT_TOKENS', '32000')),
+        'LEGACY_MAIN_LLM_MODEL': os.getenv('MAIN_LLM_MODEL', 'gpt-5-mini-2025-08-07').strip(),
+        'DIRECT_LLM_MODEL': resolve('direct.model', 'gpt-6-luna').strip(),
+        'LLM_PIPELINE_MODE': resolve('pipeline_mode', 'legacy_two_stage').strip().lower(),
+        'DIRECT_LLM_REASONING_EFFORT': resolve('direct.reasoning_effort', 'medium').strip().lower(),
+        'DIRECT_MAX_INPUT_TOKENS': int(resolve('direct.max_input_tokens', '200000')),
+        'DIRECT_MAX_OUTPUT_TOKENS': int(resolve('direct.max_output_tokens', '32000')),
         'MAIN_LLM_FALLBACK_PROVIDER': os.getenv('MAIN_LLM_FALLBACK_PROVIDER', '').strip().lower(),
         'MAIN_LLM_FALLBACK_MODEL': os.getenv('MAIN_LLM_FALLBACK_MODEL', '').strip(),
         'MAIN_LLM_OUTPUT_SUFFIX': os.getenv('MAIN_LLM_OUTPUT_SUFFIX', '5-mini').strip(),  # 5-mini=gpt-5-mini, dS4f=deepseek
-        'PREPROCESS_LLM_MODEL': os.getenv('PREPROCESS_LLM_MODEL', 'gpt-5-nano-2025-08-07').strip(),
+        'PREPROCESS_LLM_MODEL': resolve('legacy_two_stage.preprocess', 'gpt-5-nano-2025-08-07').strip(),
         'PROXY_ADDRESS': os.getenv('PROXY_ADDRESS', ''),
         'YOUTUBE_COOKIES_FILE': os.getenv('YOUTUBE_COOKIES_FILE', ''),
         'YOUTUBE_API_KEY': os.getenv('YOUTUBE_API_KEY', ''),
@@ -614,6 +615,13 @@ def load_config() -> dict:
             'YOUTUBE_SUBS_LANGS': 'en,ko,jp,en-US,en-GB',
         })
     
+    # Re-resolve after merging config.py's import-time constants.
+    config['DIRECT_LLM_MODEL'] = str(resolve('direct.model', 'gpt-6-luna')).strip()
+    config['LLM_PIPELINE_MODE'] = str(resolve('pipeline_mode', 'legacy_two_stage')).strip().lower()
+    config['DIRECT_LLM_REASONING_EFFORT'] = str(resolve('direct.reasoning_effort', 'medium')).strip().lower()
+    config['DIRECT_MAX_INPUT_TOKENS'] = int(resolve('direct.max_input_tokens', '200000'))
+    config['DIRECT_MAX_OUTPUT_TOKENS'] = int(resolve('direct.max_output_tokens', '32000'))
+
     # Env overrides for YouTube subs ( .env takes precedence )
     for _name, _default in (("LIVE_REPLAY_WAIT_HOURS", 72), ("LIVE_RETRY_MIN_INTERVAL_MIN", 60)):
         _value = os.getenv(_name, "").strip()
@@ -693,7 +701,7 @@ def load_config() -> dict:
         logger.info(
             "LLM config: mode=legacy_two_stage preprocess=%s main=%s (%s)%s output_suffix=_%s",
             config.get('PREPROCESS_LLM_MODEL'),
-            config.get('MAIN_LLM_MODEL'),
+            config.get('LEGACY_MAIN_LLM_MODEL'),
             config.get('MAIN_LLM_PROVIDER'),
             fallback_bits,
             config.get('MAIN_LLM_OUTPUT_SUFFIX'),
@@ -789,7 +797,7 @@ def initialize_clients(config: dict) -> Tuple[OpenAI, Optional[OpenAI], MainLlmC
     try:
         logger.info("  Initializing main LLM client (%s)...", primary_provider)
         primary_client = _create_llm_provider_client(primary_provider, config, openai_client)
-        logger.info("  ✓ Main LLM primary client initialized (model=%s)", config.get('MAIN_LLM_MODEL'))
+        logger.info("  ✓ Main LLM primary client initialized (model=%s)", config.get('LEGACY_MAIN_LLM_MODEL'))
     except Exception as e:
         error_type = type(e).__name__
         logger.error("[ERROR] Failed to initialize main LLM primary client")
@@ -814,7 +822,7 @@ def initialize_clients(config: dict) -> Tuple[OpenAI, Optional[OpenAI], MainLlmC
 
     main_llm = MainLlmConfig(
         primary_client=primary_client,
-        primary_model=config.get('MAIN_LLM_MODEL', 'gpt-5-mini-2025-08-07'),
+        primary_model=config.get('LEGACY_MAIN_LLM_MODEL', 'gpt-5-mini-2025-08-07'),
         primary_provider=primary_provider,
         fallback_client=fallback_client,
         fallback_model=fallback_model,

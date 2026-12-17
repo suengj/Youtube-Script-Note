@@ -43,7 +43,7 @@ def main() -> int:
     print("DATA_ROOT:", config["DATA_ROOT"])
     print(
         "PRIMARY:",
-        config.get("MAIN_LLM_MODEL"),
+        config.get("LEGACY_MAIN_LLM_MODEL"),
         f"({config.get('MAIN_LLM_PROVIDER')})",
         "suffix=_" + config.get("MAIN_LLM_OUTPUT_SUFFIX", ""),
     )
