@@ -36,9 +36,6 @@ Speech-to-Text v4.1은 YouTube 비디오의 오디오를 다운로드하고, 음
 p03_speech2text/
 ├── main.py                 # 메인 실행 스크립트
 ├── stt_function_v3.py      # 핵심 기능 함수 모듈
-├── md_relocate.py          # 레거시 flat .md를 날짜 폴더로 일회성 이동 (plist 해제됨)
-├── vid_to_title_rename.py  # VID-only 파일명 → YouTube 제목+VID 일괄 변경 (Whisper 형식 +vid- 는 스킵)
-├── zip_process.py          # M4A 무손실 아카이브 압축/복원 (config 기반)
 ├── .env                    # 환경변수 설정 파일 (API 키, 경로)
 ├── config.py             # 설정 파일 (오디오 크기·Rate Limiting·M4A 압축 등)
 ├── PROJECT.md             # 프로젝트 문서 (현재 파일)
@@ -49,15 +46,10 @@ p03_speech2text/
 ├── video_metadata_live.jsonl   # 신규 배치 메타 (DATA_ROOT)
 ├── video_metadata_merged.jsonl # merge 결과 (DATA_ROOT 기본; 구버전은 BASE_PATH 폴백 가능)
 ├── scripts/               # 유틸 스크립트
-│   ├── build_note_catalog.py      # Phase 0: note_catalog.jsonl
-│   ├── audit_note_catalog.py      # Phase 0: 갭 리포트
-│   ├── backfill_frontmatter_recent.py  # Phase 1.5
 │   ├── build_daily_digest.py      # Phase 1b: digest/YYYY_MM_DD.md
 │   ├── md_mobile_utils.py         # Phase 1b: YAML+본문 조립
 │   ├── note_catalog_utils.py      # catalog / frontmatter 공통
-│   └── smoke_test_main_llm.py     # main LLM primary + fallback smoke test
 ├── experiments/
-│   └── run_mobile_md_pilot.py     # Phase 1a pilot
 ├── audio/                 # 다운로드된 오디오 파일 저장
 ├── output_new/
 │   ├── full/             # 전체 전사 텍스트 저장
@@ -212,7 +204,6 @@ flowchart TD
     style I fill:#f3e5f5
 ```
 
-- **마크다운 저장 후**: `video_metadata_live.jsonl`에 append하고, `upload_date`가 있으면 MD 본문 최상단에 `영상 업로드 일자: YYYY-MM-DD` 헤더를 자동 추가합니다. 기존 MD 일괄 헤더 추가는 `scripts/md_add_upload_date_header.py` 사용. 상세: [YID_JSONL_REORG_PLAN.md](YID_JSONL_REORG_PLAN.md).
 - **크기 임계값**: 다운로드된 오디오가 `config.py`의 `AUDIO_SIZE_THRESHOLD_MB`(MB) 이상이면 B 이후 Whisper·간소화·요약·마크다운을 건너뛰고, `oversized_file`로 output_df에만 기록합니다.
 - **자막 우선 전사**: 업로더 자막 → (없거나 실패 시) YouTube 자동 자막(`YOUTUBE_AUTO_SCRIPT=true`) → 오디오+Whisper 순으로 시도합니다. 업로더 자막이 있으면 Whisper를 건너뛰고 자막 파일(`yt_subs/{video_id}.vtt` 등)을 전사 소스로 사용합니다. `YT_DOWNLOAD_IF_SUBS_Y`가 `False`이면 비디오(오디오)는 다운로드하지 않고 자막만 다운로드합니다. 전사 파일명: 업로더 자막 `{video_id}_subs.txt`, 자동 자막 `{video_id}_auto_subs.txt`. 자막 언어는 `config.py`의 `YOUTUBE_SUBS_LANGS` 또는 `.env`의 `YOUTUBE_SUBS_LANGS`로 설정(예: `en,ko,jp,en-US,en-GB`). **자동 자막 단일 언어 다운로드**: `info.automatic_captions`와 `default_audio_lang`(channel crawl)으로 주 언어를 결정한 뒤, 해당 언어 1개만 다운로드하여 용량·대역폭을 절감합니다. 상세: [AUTO_SUBS_SINGLE_LANG_PLAN.md](AUTO_SUBS_SINGLE_LANG_PLAN.md).
 
@@ -291,7 +282,6 @@ python main.py
 
 ### 3. config.py
 
-프로젝트 루트에 있는 설정 파일로, **오디오 크기 임계값**, **Rate Limiting**, **채널 크롤**(CHANNEL_CRAWL, CHANNEL_BACKFILL, CHANNEL_START_DATE, CHANNEL_END_DATE), **M4A 압축**(zip_process.py용 COMPRESSION_*) 등을 담습니다. API 키와 경로는 `.env`에만 두고, 이 파일에는 민감하지 않은 앱 설정만 둡니다.
 
 **위치:** `main.py`와 같은 디렉터리의 `config.py` (실행 경로와 무관하게 동일 디렉터리 기준).
 
@@ -835,13 +825,11 @@ IP 블록 방지 및 OOM 방지를 위한 설정은 **`config.py`**에서 합니
     - "Fetching files" 메시지 최소화 (첫 번째 비디오에서만 발생)
     - 모델 캐싱으로 후속 비디오 처리 속도 개선
 13. **config.py 분리**: Rate Limiting·오디오 크기 임계값(AUDIO_SIZE_THRESHOLD_MB)을 config.py으로 이전, .env는 API 키·경로만 유지
-14. **M4A 아카이브 압축(zip_process.py)**: 로컬 다운로드 M4A를 아카이브 경로(예: 별도 SSD)에서 zstd/7z 무손실 압축·복원, SHA256 검증, COMPRESSION_MIN_SIZE_MB·COMPRESSION_DELETE_AFTER_UNZIP 등 config 기반
 15. **채널 기반 증분 배치**: 옵션 A(channel_df.csv + 채널별 시점), backfill/구간 처리 규칙, t+3 스킵·t+1·t+2 처리. `channel_crawl.py` 모듈(YouTube Data API 기반, `YOUTUBE_API_KEY` 필요) + main.py 연동 구현 완료.
 16. **중복 실행 방지 lock**: 실행 시작 시 lock을 획득해 중복 배치를 차단합니다. scheduled/manual 충돌 시 지정 메시지를 출력하고 종료합니다.
 17. **큐 영속화 (`crawl_yt_list.csv`)**: 채널 크롤 후보 URL을 `queued/failed/done` 상태로 저장하고 `retry_count`, `last_error`, `done_at`을 유지합니다.
 18. **Dual cursor 분리**: channel_df에 `last_discovered_published_at`(큐 적재 watermark)와 `last_processed_published_at`(실처리 완료 watermark)을 분리해 관리합니다.
 19. **쇼츠 필터(채널 크롤 전용)**: `config.py`의 `FILTERING_SHORTS_MINUTES` 기준으로 Shorts를 후보에서 제외합니다.
-20. **JSONL 메타데이터 + MD 업로드 일자 헤더**: main.py가 `video_metadata_live.jsonl`에 append하고, MD 저장 시 본문 상단에 `영상 업로드 일자: YYYY-MM-DD` 자동 추가. 기존 MD는 `scripts/md_add_upload_date_header.py`로 일괄 추가. 상세: [YID_JSONL_REORG_PLAN.md](YID_JSONL_REORG_PLAN.md).
 
 ## 최근 업데이트 (2026-02-12)
 
