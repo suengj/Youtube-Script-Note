@@ -101,9 +101,15 @@ def get_provider() -> Any:
     global _PROVIDER
     with _PROVIDER_LOCK:
         if _PROVIDER is None:
-            from .jev import JevProvider
+            from .jev import DeciderFirstProvider, JevConfigError, JevProvider
 
-            _PROVIDER = JevProvider()
+            route = os.environ.get("P03_CLASSIFY_ROUTE", "decider-first")
+            if route == "decider-first":
+                _PROVIDER = DeciderFirstProvider()
+            elif route == "jev-1.13":
+                _PROVIDER = JevProvider()
+            else:
+                raise JevConfigError("invalid P03_CLASSIFY_ROUTE")
         return _PROVIDER
 
 
@@ -164,7 +170,14 @@ def classify_if_needed(
         provider = None
         error = f"{type(exc).__name__}: {str(exc)[:200]}"
 
+    from .jev import DECIDER_MODEL, JEV_MODEL, OVER_LIMIT_MODEL, DeciderFirstProvider, rubric_hash
     key = cache_key(content_hash, taxonomy_version, provider.name, provider.model, provider.prompt_version) if provider else None
+    keys = {key} if key else set()
+    if isinstance(provider, DeciderFirstProvider):
+        keys.update(cache_key(content_hash, taxonomy_version, name, model, f"jev-rubric-{rubric_hash(model)}")
+                    for name, model in (("jev", JEV_MODEL), ("jev", OVER_LIMIT_MODEL), ("openrouter", DECIDER_MODEL)))
+    if isinstance(previous, dict) and previous.get("cache_key") in keys:
+        key = previous["cache_key"]
     if (not force and key and isinstance(previous, dict) and previous.get("cache_key") == key
             and previous.get("content_hash") == content_hash and not previous.get("error")):
         out.action = "cached"
@@ -185,15 +198,26 @@ def classify_if_needed(
         out.provider_calls = 1
         try:
             if hasattr(provider, "classify_detail"):
-                scores, reason, details = provider.classify_detail(raw.decode("utf-8-sig"))
+                if isinstance(provider, DeciderFirstProvider):
+                    scores, reason, details = provider.classify_detail(raw.decode("utf-8-sig"), index_path=index_path)
+                else:
+                    scores, reason, details = provider.classify_detail(raw.decode("utf-8-sig"))
             else:
                 scores, reason = provider.classify(raw.decode("utf-8-sig"))
             _validate_scores(scores)
         except Exception as exc:  # isolated: keep the stale entry, retry on the next run
+            from .jev import JevConfigError
+            if isinstance(exc, JevConfigError) and isinstance(provider, DeciderFirstProvider) and not os.environ.get("OPENROUTER_API_KEY"):
+                out.provider_calls = 0
             error = f"{type(exc).__name__}: {str(exc)[:200]}"
             scores = details = reason = None
 
-    from .jev import JEV_MODEL, JEV_SCORE_SEMANTICS
+    from .jev import JEV_SCORE_SEMANTICS
+    actual_name = details.get("classifier", provider.name) if isinstance(details, dict) and provider else getattr(provider, "name", "jev")
+    actual_model = details.get("model", provider.model) if isinstance(details, dict) and provider else getattr(provider, "model", JEV_MODEL)
+    actual_prompt = f"jev-rubric-{rubric_hash(actual_model)}" if isinstance(provider, DeciderFirstProvider) else getattr(provider, "prompt_version", "unconfigured")
+    if provider is not None and error is None:
+        key = cache_key(content_hash, taxonomy_version, actual_name, actual_model, actual_prompt)
 
     def apply(idx: dict) -> bool:
         prev = idx["entries"].get(vid)
@@ -208,9 +232,9 @@ def classify_if_needed(
                           "Classification failed; scores are placeholders."))[:240],
             "score_semantics": getattr(provider, "score_semantics", JEV_SCORE_SEMANTICS),
             "taxonomy_version": taxonomy_version,
-            "classifier": provider.name if provider else "jev",
-            "model": provider.model if provider else JEV_MODEL,
-            "prompt_version": provider.prompt_version if provider else (prev.get("prompt_version", "") if cached else "unconfigured"),
+            "classifier": actual_name,
+            "model": actual_model,
+            "prompt_version": actual_prompt if provider else (prev.get("prompt_version", "") if cached else "unconfigured"),
             "classified_at": now() if error is None else (prev.get("classified_at") if cached else now()),
             "stale": error is not None,
             "error": error,
@@ -230,8 +254,8 @@ def classify_if_needed(
         idx["entries"][vid] = entry
         idx["taxonomy_version"] = taxonomy_version
         if provider is not None and error is None:
-            idx["classifier_config"] = {"classifier": provider.name, "model": provider.model,
-                                        "prompt_version": provider.prompt_version}
+            idx["classifier_config"] = {"classifier": actual_name, "model": actual_model,
+                                        "prompt_version": actual_prompt}
         return True
 
     update_index(index_path, apply)

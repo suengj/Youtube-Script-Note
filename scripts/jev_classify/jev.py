@@ -13,6 +13,11 @@ Authorization header; it is never logged, stored, or included in an error messag
 from __future__ import annotations
 
 import hashlib
+import fcntl
+import tempfile
+import threading
+import time
+from pathlib import Path
 import json
 import os
 import re
@@ -24,6 +29,9 @@ from urllib.parse import urlsplit
 from .taxonomy import TOPIC_IDS
 
 JEV_MODEL = "jev-1.13.0"
+DECIDER_MODEL = "perplexity/pplx-decider-v1.3:free"
+OVER_LIMIT_MODEL = "jev-1.16.0"
+OR_URL = "https://openrouter.ai/api/v1/decisions"
 DEFAULT_BASE_URL = "https://api.typesafe.ai"
 KEY_FILE_ENV = "JEV_API_KEY_FILE"
 BASE_URL_ENV = "JEV_BASE_URL"
@@ -78,10 +86,10 @@ def build_questions() -> dict[str, dict[str, Any]]:
     }
 
 
-def rubric_hash() -> str:
+def rubric_hash(model: str = JEV_MODEL) -> str:
     payload = {"questions": build_questions(), "tldr_min_chars": TLDR_MIN_CHARS,
                "tldr_max_chars": TLDR_MAX_CHARS, "excerpt_chars": EXCERPT_CHARS,
-               "state_format": STATE_FORMAT, "model": JEV_MODEL}
+               "state_format": STATE_FORMAT, "model": model}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
 
 
@@ -129,8 +137,9 @@ class JevProvider:
     score_semantics = JEV_SCORE_SEMANTICS
 
     def __init__(self, *, key_file: str | None = None, base_url: str | None = None,
-                 timeout: float = DEFAULT_TIMEOUT, opener: Any = None):
-        self.prompt_version = f"jev-rubric-{rubric_hash()}"
+                 timeout: float = DEFAULT_TIMEOUT, opener: Any = None, model: str = JEV_MODEL):
+        self.model = model
+        self.prompt_version = f"jev-rubric-{rubric_hash(model)}"
         self.base_url = (base_url or os.environ.get(BASE_URL_ENV) or DEFAULT_BASE_URL).rstrip("/")
         try:
             parsed = urlsplit(self.base_url)
@@ -189,6 +198,9 @@ class JevProvider:
 
     def classify_detail(self, text: str) -> tuple[dict[str, int], str, dict[str, Any]]:
         payload = self._post({"state": build_state(text), "model": self.model, "questions": build_questions()})
+        return self._parse(payload)
+
+    def _parse(self, payload: dict[str, Any]) -> tuple[dict[str, int], str, dict[str, Any]]:
         answers = payload.get("answers")
         if not isinstance(answers, dict) or set(answers) != set(SCORE_TOPICS):
             raise JevInvalidResponseError("JEV answers do not match the requested topics")
@@ -231,4 +243,114 @@ class JevProvider:
 
     def classify(self, text: str) -> tuple[dict[str, int], str]:
         scores, reason, _details = self.classify_detail(text)
+        return scores, reason
+
+
+class JevModelError(JevInvalidResponseError):
+    """A different model answered; do not silently substitute another model."""
+
+
+class DeciderFirstProvider:
+    name = "openrouter"
+    model = DECIDER_MODEL
+    prompt_version = f"jev-rubric-{rubric_hash(DECIDER_MODEL)}"
+    score_semantics = JEV_SCORE_SEMANTICS
+
+    def __init__(self, *, opener=None, clock=None, sleep=None, jev_factory=None):
+        self._opener = opener or urllib.request.urlopen
+        self._clock = clock or time.time
+        self._sleep = sleep or time.sleep
+        self._jev_factory = jev_factory or (lambda: JevProvider(model=OVER_LIMIT_MODEL))
+        self._lock = threading.Lock()
+        self._next_at = 0.0
+        self.usage = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
+
+    def _quota(self, path: Path, *, exhaust_day: str | None = None) -> str | None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        day = time.strftime('%Y-%m-%d', time.gmtime(self._clock()))
+        with self._lock, path.with_suffix('.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                try:
+                    state = json.loads(path.read_text(encoding='utf-8'))
+                    if not isinstance(state, dict):
+                        raise ValueError('invalid quota')
+                except FileNotFoundError:
+                    state = {}
+                if state.get('day') != day:
+                    state = {'day': day, 'used': 0, 'exhausted': False}
+                if exhaust_day:
+                    if exhaust_day != day:
+                        return None
+                    state['exhausted'] = True
+                else:
+                    limit = int(os.environ.get('P03_DECIDER_DAILY_LIMIT', '300'))
+                    if limit < 0:
+                        raise JevConfigError('P03_DECIDER_DAILY_LIMIT must be nonnegative')
+                    if state['exhausted'] or state['used'] >= limit:
+                        return None
+                    state['used'] += 1
+                fd, tmp = tempfile.mkstemp(prefix='.decider-quota-', dir=path.parent)
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                        json.dump(state, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(tmp, path)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                if not exhaust_day:
+                    wait = max(0.0, self._next_at - self._clock())
+                    self._next_at = max(self._next_at, self._clock()) + 3.0
+                    if wait:
+                        self._sleep(wait)
+                return day
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def classify_detail(self, text: str, *, index_path: Path) -> tuple[dict[str, int], str, dict[str, Any]]:
+        key = os.environ.get('OPENROUTER_API_KEY')
+        reason = 'decider not configured' if not key else 'decider daily free limit reached'
+        path = Path(index_path).parent / 'decider_quota.json'
+        day = self._quota(path) if key else None
+        if day:
+            body = {'state': build_state(text), 'model': DECIDER_MODEL, 'questions': build_questions(),
+                    'provider': {'allow_fallbacks': False}}
+            request = urllib.request.Request(OR_URL, data=json.dumps(body, ensure_ascii=False).encode('utf-8'),
+                                             method='POST', headers={'Authorization': f'Bearer {key}',
+                                                                     'Content-Type': 'application/json'})
+            try:
+                with self._opener(request, timeout=DEFAULT_TIMEOUT) as response:
+                    payload = json.loads(response.read().decode('utf-8'))
+                reported = payload.get('model', '') if isinstance(payload, dict) else ''
+                base = DECIDER_MODEL.removesuffix(':free')
+                if not isinstance(reported, str) or not (reported in (DECIDER_MODEL, base) or
+                        re.fullmatch(re.escape(base) + r'-\d{8}', reported)):
+                    raise JevModelError('Decider returned an unexpected model')
+                parser = JevProvider.__new__(JevProvider)
+                parser._key = key
+                parser.usage = self.usage
+                scores, result, details = parser._parse(payload)
+                details.update(classifier='openrouter', model=DECIDER_MODEL)
+                return scores, result, details
+            except JevModelError:
+                raise
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and 'per-day' in exc.read().decode('utf-8', errors='replace').lower():
+                    self._quota(path, exhaust_day=day)
+                    reason = 'decider daily free limit (HTTP 429)'
+                else:
+                    reason = f'decider error: HTTP {exc.code}'
+            except (JevError, OSError, ValueError, UnicodeError) as exc:
+                reason = f'decider error: {type(exc).__name__}'
+        jev = self._jev_factory()
+        scores, result, details = jev.classify_detail(text)
+        for name in self.usage:
+            self.usage[name] += jev.usage.get(name, 0)
+        details.update(classifier='jev', model=OVER_LIMIT_MODEL, fallback_reason=reason)
+        return scores, result, details
+
+    def classify(self, text: str, *, index_path: Path) -> tuple[dict[str, int], str]:
+        scores, reason, _ = self.classify_detail(text, index_path=index_path)
         return scores, reason
