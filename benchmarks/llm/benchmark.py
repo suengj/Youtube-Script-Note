@@ -537,7 +537,7 @@ def write_report(out_dir: Path, summary: Dict[str, Any], manifest: Dict[str, Any
         f"| Stage | Provider | Model |",
         f"|-------|----------|-------|",
         f"| Preprocess | openai | `{runtime_config.get('PREPROCESS_LLM_MODEL')}` |",
-        f"| Main | {runtime_config.get('MAIN_LLM_PROVIDER')} | `{runtime_config.get('MAIN_LLM_MODEL')}` |",
+        f"| Main | {runtime_config.get('MAIN_LLM_PROVIDER')} | `{runtime_config.get('LEGACY_MAIN_LLM_MODEL')}` |",
     ]
     if runtime_config.get("MAIN_LLM_FALLBACK_MODEL"):
         lines.append(f"| Fallback | {runtime_config.get('MAIN_LLM_FALLBACK_PROVIDER')} | `{runtime_config.get('MAIN_LLM_FALLBACK_MODEL')}` |")
@@ -586,7 +586,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     manifest_copy = {**manifest, "runtime_config": {
         k: config.get(k) for k in (
-            "PREPROCESS_LLM_MODEL", "MAIN_LLM_PROVIDER", "MAIN_LLM_MODEL",
+            "PREPROCESS_LLM_MODEL", "MAIN_LLM_PROVIDER", "LEGACY_MAIN_LLM_MODEL",
             "MAIN_LLM_FALLBACK_PROVIDER", "MAIN_LLM_FALLBACK_MODEL", "MAIN_LLM_OUTPUT_SUFFIX",
         )
     }, "benchmark_params": {"runs": args.runs, "quick": args.quick, "stage": args.stage}}

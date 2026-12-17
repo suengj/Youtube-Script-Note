@@ -10,21 +10,21 @@ import logging
 import os
 from typing import Optional
 
+from models_registry import resolve
+
 # Application semver (v5.0: selectable single-pass Responses pipeline)
 APP_VERSION = "5.0.0"
 NOTE_CATALOG_SCHEMA_VERSION = 1
 
-# v5 intends direct_luna as the eventual default. Keep rollback mode active until
-# the owner approves the cutover.
-LLM_PIPELINE_MODE = os.getenv("LLM_PIPELINE_MODE", "legacy_two_stage").strip().lower()
+LLM_PIPELINE_MODE = resolve("pipeline_mode", "legacy_two_stage").strip().lower()
 if LLM_PIPELINE_MODE not in {"direct_luna", "legacy_two_stage"}:
     raise ValueError("LLM_PIPELINE_MODE must be direct_luna or legacy_two_stage")
-MAIN_LLM_MODEL = os.getenv("DIRECT_LLM_MODEL", "gpt-6-luna").strip()
-DIRECT_LLM_REASONING_EFFORT = os.getenv("DIRECT_LLM_REASONING_EFFORT", "medium").strip().lower()
+MAIN_LLM_MODEL = resolve("direct.model", "gpt-6-luna").strip()
+DIRECT_LLM_REASONING_EFFORT = resolve("direct.reasoning_effort", "medium").strip().lower()
 if DIRECT_LLM_REASONING_EFFORT not in {"low", "medium", "high"}:
     raise ValueError("DIRECT_LLM_REASONING_EFFORT must be low, medium, or high")
-DIRECT_MAX_INPUT_TOKENS = int(os.getenv("DIRECT_MAX_INPUT_TOKENS", "200000"))
-DIRECT_MAX_OUTPUT_TOKENS = int(os.getenv("DIRECT_MAX_OUTPUT_TOKENS", "32000"))  # Includes reasoning tokens.
+DIRECT_MAX_INPUT_TOKENS = int(resolve("direct.max_input_tokens", "200000"))
+DIRECT_MAX_OUTPUT_TOKENS = int(resolve("direct.max_output_tokens", "32000"))  # Includes reasoning tokens.
 if DIRECT_MAX_INPUT_TOKENS < 1 or DIRECT_MAX_OUTPUT_TOKENS < 1:
     raise ValueError("DIRECT_MAX_INPUT_TOKENS and DIRECT_MAX_OUTPUT_TOKENS must be positive")
 
