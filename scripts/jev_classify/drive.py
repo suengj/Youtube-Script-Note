@@ -9,8 +9,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from .classify import classify_if_needed, classify_enabled
-from .index import INDEX_FILENAME, cache_key, empty_index, load_index, serialize, validate
+from .classify import classify_if_needed, classify_enabled, matching_cache_key, resolve_identity
+from .index import INDEX_FILENAME, load_index, serialize, validate
 from .taxonomy import TAXONOMY_VERSION
 
 logger = logging.getLogger(__name__)
@@ -146,49 +146,18 @@ def _classify_bytes(raw, name, file_id, index_path, provider=None, deadline=None
         raise _DeadlineExpired("JEV phase deadline reached before classification")
     path = index_path.parent / name
     path.write_bytes(raw)
-    kwargs = {}
-    if deadline is not None and provider is None:
-        def bounded_provider():
-            from .classify import get_provider
-            value = get_provider()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise _DeadlineExpired("JEV phase deadline reached before provider call")
-            if hasattr(value, "timeout"):
-                value.timeout = min(value.timeout, remaining)
-            return value
-        kwargs["provider_factory"] = bounded_provider
-    elif provider is not None and deadline is not None and hasattr(provider, "timeout"):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise _DeadlineExpired("JEV phase deadline reached before provider call")
-        provider.timeout = min(provider.timeout, remaining)
-    return classify_if_needed(path, index_path, drive_file_id=file_id, provider=provider, **kwargs)
+    return classify_if_needed(path, index_path, drive_file_id=file_id, provider=provider, deadline=deadline)
 
 
-def _valid_entry(entry, raw):
-    if not isinstance(entry, dict) or entry.get("error") or entry.get("stale"):
-        return False
-    try:
-        validate({**empty_index(), "entries": {entry["video_id"]: entry}})
-        from .jev import JEV_MODEL, rubric_hash
-        expected = cache_key(_sha(raw), TAXONOMY_VERSION, "jev", JEV_MODEL,
-                             f"jev-rubric-{rubric_hash()}")
-        return entry.get("content_hash") == _sha(raw) and entry.get("cache_key") == expected
-    except Exception:
-        return False
-
-
-def _defer_upload(index, file_id, name, raw):
+def _defer_upload(index, file_id, name, raw, provider=None):
     """Persist a capped upload as a retryable entry in the existing index schema."""
     from datetime import datetime, timezone
-    from .classify import resolve_identity
     from .jev import JEV_MODEL, JEV_SCORE_SEMANTICS
     from .taxonomy import TOPIC_IDS
 
     vid, source_url = resolve_identity(raw)
     previous = index["entries"].get(vid)
-    if _valid_entry(previous, raw):
+    if matching_cache_key(previous, _sha(raw), provider=provider):
         return
     lineage = dict(previous.get("lineage") or {}) if isinstance(previous, dict) else {}
     lineage["drive_name"] = name
@@ -197,19 +166,23 @@ def _defer_upload(index, file_id, name, raw):
         ids.append(file_id)
     lineage["drive_file_ids"] = ids
     index["entries"][vid] = {
-        "video_id": vid, "source_url": source_url, "content_hash": _sha(raw),
+        "video_id": vid, "source_url": source_url,
+        "content_hash": previous.get("content_hash") if previous else _sha(raw),
         "category_scores": (previous.get("category_scores") if isinstance(previous, dict)
                             else {topic: 0 for topic in TOPIC_IDS}),
         "reason": previous.get("reason", "") if isinstance(previous, dict) else "Classification deferred.",
         "score_semantics": (previous.get("score_semantics") if isinstance(previous, dict)
                             else JEV_SCORE_SEMANTICS),
-        "taxonomy_version": TAXONOMY_VERSION,
+        "taxonomy_version": previous.get("taxonomy_version") if previous else TAXONOMY_VERSION,
         "classifier": previous.get("classifier") if isinstance(previous, dict) else "jev",
         "model": previous.get("model") if isinstance(previous, dict) else JEV_MODEL,
         "prompt_version": previous.get("prompt_version") if isinstance(previous, dict) else "deferred",
-        "classified_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "classified_at": (previous["classified_at"] if previous else
+                          datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")),
         "stale": True, "error": "Deferred by JEV phase time cap", "cache_key": None, "lineage": lineage,
     }
+    if previous and "details" in previous:
+        index["entries"][vid]["details"] = previous["details"]
 
 
 def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
@@ -223,25 +196,32 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
     temp, index_path = _local_index(original)
     calls = ok = errors = cached = visited = 0
     processed = set()
-    upload_pos = 0
+    uploads_done = 0
+    deferred = False
     try:
-        for upload_pos, (file_id, name, raw) in enumerate(uploads):
+        for file_id, name, raw in uploads:
             if classify_deadline is not None and time.monotonic() >= classify_deadline:
+                deferred = True
                 break
             if max_calls is not None and calls >= max_calls:
                 break
             try:
                 outcome = _classify_bytes(raw, name, file_id, index_path, provider, classify_deadline)
             except _DeadlineExpired:
+                deferred = True
                 break
+            calls += outcome.provider_calls
+            if outcome.action == "deferred":
+                deferred = True
+                break
+            uploads_done += 1
             visited += 1
             if outcome.video_id:
                 processed.add(outcome.video_id)
-            calls += outcome.provider_calls
             ok += outcome.action == "classified"
             cached += outcome.action == "cached"
             errors += outcome.action in {"failed", "unresolved", "read_error"}
-        if retries:
+        if retries and not deferred:
             todo = [e for e in index["entries"].values() if isinstance(e, dict) and e.get("error")]
             for entry in sorted(todo, key=lambda e: e.get("video_id", ""))[:20]:
                 if entry.get("video_id") in processed:
@@ -255,27 +235,28 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
                 fid = ids[-1] if ids else ""
                 if not fid:
                     continue
-                meta = _meta(drive, fid, deadline)
-                raw = _bytes(_execute(drive.files().get_media(fileId=fid), deadline))
-                if classify_deadline is not None and time.monotonic() >= classify_deadline:
-                    break
                 try:
+                    meta = _meta(drive, fid, classify_deadline)
+                    raw = _bytes(_execute(drive.files().get_media(fileId=fid), classify_deadline))
+                    if classify_deadline is not None and time.monotonic() >= classify_deadline:
+                        break
                     outcome = _classify_bytes(raw, meta.get("name") or "retry.md", fid, index_path, provider, classify_deadline)
                 except _DeadlineExpired:
+                    break
+                calls += outcome.provider_calls
+                if outcome.action == "deferred":
                     break
                 visited += 1
                 if outcome.video_id:
                     processed.add(outcome.video_id)
-                calls += outcome.provider_calls
                 ok += outcome.action == "classified"
                 cached += outcome.action == "cached"
                 errors += outcome.action in {"failed", "unresolved", "read_error"}
-        if retries and classify_deadline is not None and time.monotonic() >= classify_deadline:
+        if retries and deferred:
             pending = json.loads(index_path.read_text(encoding="utf-8"))
-            start = min(upload_pos, len(uploads))
-            for file_id, name, raw in uploads[start:]:
+            for file_id, name, raw in uploads[uploads_done:]:
                 try:
-                    _defer_upload(pending, file_id, name, raw)
+                    _defer_upload(pending, file_id, name, raw, provider)
                 except Exception:
                     continue
             index_path.write_bytes(serialize(pending))
@@ -348,28 +329,23 @@ def backfill_drive(*, dry_run=False, max_calls=None, all_sources=False, drive=No
         with tempfile.NamedTemporaryFile() as f:
             f.write(raw); f.flush()
             try:
-                from .classify import resolve_identity
                 vid, _ = resolve_identity(raw)
             except Exception:
                 unresolved += 1
                 continue
-        if _valid_entry(index["entries"].get(vid), raw):
+        if matching_cache_key(index["entries"].get(vid), _sha(raw), provider=provider):
             already += 1
         else:
             work.append((fid, meta.get("name") or item.get("file") or f"{vid}.md", raw))
     work.sort(key=lambda row: (date_by_id.get(row[0], "9999-99-99"), row[1]))
-    from .jev import JEV_MODEL, rubric_hash
-    prompt = f"jev-rubric-{rubric_hash()}"
-    planned_keys = {}
+    planned_content = {}
     planned_calls = 0
     for _, _, raw in work:
-        from .classify import resolve_identity
         vid, _ = resolve_identity(raw)
-        key = cache_key(_sha(raw), TAXONOMY_VERSION, "jev", JEV_MODEL, prompt)
-        current = planned_keys.get(vid, (index["entries"].get(vid) or {}).get("cache_key"))
-        if current != key:
+        content_hash = _sha(raw)
+        if planned_content.get(vid) != content_hash:
             planned_calls += 1
-        planned_keys[vid] = key
+        planned_content[vid] = content_hash
     if dry_run:
         print(json.dumps({"would_call": min(planned_calls, max_calls or planned_calls),
                           "already_valid": already, "unresolved": unresolved}, sort_keys=True))

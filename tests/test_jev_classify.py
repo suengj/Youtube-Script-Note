@@ -125,6 +125,7 @@ def test_new_source_failure_records_error_entry_then_retries(env):
 
 def test_missing_key_makes_no_call_and_marks_retry(env, monkeypatch):
     monkeypatch.delenv("JEV_API_KEY_FILE", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setattr(cl, "_PROVIDER", None)
     out = cl.classify_if_needed(env.src, env.index)
     assert out.action == "failed" and out.provider_calls == 0 and "JEV_API_KEY_FILE" in out.error
