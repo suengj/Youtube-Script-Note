@@ -7,11 +7,13 @@ import logging
 import os
 import tempfile
 import time
+from contextlib import closing, nullcontext
+from copy import copy, deepcopy
 from pathlib import Path
 
-from .classify import classify_if_needed, classify_enabled, matching_cache_key, resolve_identity
-from .index import INDEX_FILENAME, load_index, serialize, validate
-from .jev import JevError
+from .classify import classify_if_needed, classify_enabled, matching_cache_key
+from .index import INDEX_FILENAME, empty_index, load_index, serialize, validate
+from .jev import JevError, _before_deadline
 from .taxonomy import TAXONOMY_VERSION
 
 logger = logging.getLogger(__name__)
@@ -56,6 +58,36 @@ def _meta(drive, file_id, deadline=None):
         fields="id,name,mimeType,parents,headRevisionId,modifiedTime,md5Checksum",
         supportsAllDrives=True)
     return _execute(request, deadline)
+
+
+def _retry_download(drive, file_id, deadline):
+    from google_auth_httplib2 import AuthorizedHttp
+    from httplib2 import Http
+
+    def read():
+        files = drive.files()
+        request = files.get(fileId=file_id, fields="name", supportsAllDrives=True)
+        media = files.get_media(fileId=file_id)
+        auth = getattr(request, "http", None)
+        private = None
+        if deadline is not None and isinstance(auth, (AuthorizedHttp, Http)):
+            # Keep transport settings but isolate the state a timed-out read can still use.
+            transport = auth.http if isinstance(auth, AuthorizedHttp) else auth
+            private = copy(transport)
+            private.connections, private.cache, private.authorizations = {}, None, []
+            private.credentials = deepcopy(transport.credentials)
+            private.certificates = deepcopy(transport.certificates)
+            if private.timeout is None:
+                private.timeout = max(0.0, deadline - time.monotonic())
+            if isinstance(auth, AuthorizedHttp):
+                private = AuthorizedHttp(copy(auth.credentials), http=private)
+        with closing(private) if private is not None else nullcontext():
+            if private is not None:
+                request.http = media.http = private
+            meta = _execute(request, deadline)
+            return meta.get("name") or "retry.md", _bytes(_execute(media, deadline))
+
+    return _before_deadline(read, deadline)
 
 
 def _download(drive, file_id, deadline=None):
@@ -147,19 +179,33 @@ def _classify_bytes(raw, name, file_id, index_path, provider=None, deadline=None
         raise _DeadlineExpired("JEV phase deadline reached before classification")
     path = index_path.parent / name
     path.write_bytes(raw)
-    return classify_if_needed(path, index_path, drive_file_id=file_id, provider=provider, deadline=deadline,
-                              on_request=on_request)
+    outcome = classify_if_needed(path, index_path, drive_file_id=file_id, provider=provider, deadline=deadline,
+                                 on_request=on_request)
+    if outcome.action == "deferred":
+        raise _DeadlineExpired(outcome.error)
+    return outcome
+
+
+def _valid_entry(entry, raw, provider=None):
+    if not isinstance(entry, dict) or entry.get("error") or entry.get("stale"):
+        return False
+    try:
+        validate({**empty_index(), "entries": {entry["video_id"]: entry}})
+        return matching_cache_key(entry, _sha(raw), provider=provider) is not None
+    except Exception:
+        return False
 
 
 def _defer_upload(index, file_id, name, raw, provider=None):
     """Persist a capped upload as a retryable entry in the existing index schema."""
     from datetime import datetime, timezone
+    from .classify import resolve_identity
     from .jev import JEV_MODEL, JEV_SCORE_SEMANTICS
     from .taxonomy import TOPIC_IDS
 
     vid, source_url = resolve_identity(raw)
     previous = index["entries"].get(vid)
-    if matching_cache_key(previous, _sha(raw), provider=provider):
+    if _valid_entry(previous, raw, provider):
         return
     lineage = dict(previous.get("lineage") or {}) if isinstance(previous, dict) else {}
     lineage["drive_name"] = name
@@ -168,23 +214,23 @@ def _defer_upload(index, file_id, name, raw, provider=None):
         ids.append(file_id)
     lineage["drive_file_ids"] = ids
     index["entries"][vid] = {
-        "video_id": vid, "source_url": source_url,
-        "content_hash": previous.get("content_hash") if previous else _sha(raw),
+        "video_id": vid, "source_url": source_url, "content_hash": _sha(raw),
         "category_scores": (previous.get("category_scores") if isinstance(previous, dict)
                             else {topic: 0 for topic in TOPIC_IDS}),
         "reason": previous.get("reason", "") if isinstance(previous, dict) else "Classification deferred.",
         "score_semantics": (previous.get("score_semantics") if isinstance(previous, dict)
                             else JEV_SCORE_SEMANTICS),
-        "taxonomy_version": previous.get("taxonomy_version") if previous else TAXONOMY_VERSION,
+        "taxonomy_version": TAXONOMY_VERSION,
         "classifier": previous.get("classifier") if isinstance(previous, dict) else "jev",
         "model": previous.get("model") if isinstance(previous, dict) else JEV_MODEL,
         "prompt_version": previous.get("prompt_version") if isinstance(previous, dict) else "deferred",
-        "classified_at": (previous["classified_at"] if previous else
-                          datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")),
+        "classified_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "stale": True, "error": "Deferred by JEV phase time cap", "cache_key": None, "lineage": lineage,
     }
-    if previous and "details" in previous:
-        index["entries"][vid]["details"] = previous["details"]
+    if previous:
+        for field in ("content_hash", "taxonomy_version", "classified_at", "details"):
+            if field in previous:
+                index["entries"][vid][field] = previous[field]
 
 
 def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
@@ -198,7 +244,7 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
     temp, index_path = _local_index(original)
     calls = ok = errors = cached = visited = 0
     processed = set()
-    uploads_done = 0
+    upload_pos = 0
     deferred = False
 
     def count_request():
@@ -208,11 +254,9 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
         calls += 1
 
     try:
-        for file_id, name, raw in uploads:
-            if classify_deadline is not None and time.monotonic() >= classify_deadline:
-                deferred = True
-                break
+        for upload_pos, (file_id, name, raw) in enumerate(uploads):
             if max_calls is not None and calls >= max_calls:
+                deferred = classify_deadline is not None and time.monotonic() >= classify_deadline
                 break
             try:
                 outcome = _classify_bytes(raw, name, file_id, index_path, provider, classify_deadline,
@@ -220,10 +264,6 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
             except _DeadlineExpired:
                 deferred = True
                 break
-            if outcome.action == "deferred":
-                deferred = True
-                break
-            uploads_done += 1
             visited += 1
             if outcome.video_id:
                 processed.add(outcome.video_id)
@@ -245,9 +285,7 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
                 if not fid:
                     continue
                 try:
-                    meta = _meta(drive, fid, classify_deadline)
-                    raw = _bytes(_execute(drive.files().get_media(fileId=fid), classify_deadline))
-                    name = meta.get("name") or "retry.md"
+                    name, raw = _retry_download(drive, fid, classify_deadline)
                 except TimeoutError:
                     break  # Use the rest of the phase for the index write.
                 except Exception as exc:
@@ -260,8 +298,6 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
                                               on_request=count_request)
                 except _DeadlineExpired:
                     break
-                if outcome.action == "deferred":
-                    break
                 visited += 1
                 if outcome.video_id:
                     processed.add(outcome.video_id)
@@ -270,7 +306,8 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
                 errors += outcome.action in {"failed", "unresolved", "read_error"}
         if retries and deferred:
             pending = json.loads(index_path.read_text(encoding="utf-8"))
-            for file_id, name, raw in uploads[uploads_done:]:
+            start = min(upload_pos, len(uploads))
+            for file_id, name, raw in uploads[start:]:
                 try:
                     _defer_upload(pending, file_id, name, raw, provider)
                 except Exception:
@@ -345,11 +382,12 @@ def backfill_drive(*, dry_run=False, max_calls=None, all_sources=False, drive=No
         with tempfile.NamedTemporaryFile() as f:
             f.write(raw); f.flush()
             try:
+                from .classify import resolve_identity
                 vid, _ = resolve_identity(raw)
             except Exception:
                 unresolved += 1
                 continue
-        if matching_cache_key(index["entries"].get(vid), _sha(raw), provider=provider):
+        if _valid_entry(index["entries"].get(vid), raw, provider):
             already += 1
         else:
             work.append((fid, meta.get("name") or item.get("file") or f"{vid}.md", raw))
@@ -357,23 +395,25 @@ def backfill_drive(*, dry_run=False, max_calls=None, all_sources=False, drive=No
     planned_content = {}
     planned_calls = 0
     for _, _, raw in work:
+        from .classify import resolve_identity
         vid, _ = resolve_identity(raw)
         content_hash = _sha(raw)
         if planned_content.get(vid) != content_hash:
             planned_calls += 1
         planned_content[vid] = content_hash
-    estimate = {"would_call": min(planned_calls, max_calls or planned_calls),
-                "already_valid": already, "unresolved": unresolved}
     if dry_run:
-        print(json.dumps(estimate, sort_keys=True))
-        return estimate
+        print(json.dumps({"would_call": min(planned_calls, max_calls or planned_calls),
+                          "already_valid": already, "unresolved": unresolved}, sort_keys=True))
+        return {"would_call": min(planned_calls, max_calls or planned_calls),
+                "already_valid": already, "unresolved": unresolved}
+    limit = max_calls if max_calls is not None else float("inf")
     calls = total = 0
     for start in range(0, len(work), 100):
         chunk = work[start:start + 100]
-        remaining = max_calls - calls if max_calls is not None else None
-        report = _run(drive, chunk, retries=False, max_calls=remaining, provider=provider)
+        report = _run(drive, chunk, retries=False, max_calls=limit - calls, provider=provider)
         calls += report["calls"]
         total += report["processed_sources"]
-        if max_calls is not None and calls >= max_calls:
+        if calls >= limit:
             break
-    return {**estimate, "processed": total, "calls": calls, "index_file_id": INDEX_FILE_ID}
+    return {"would_call": min(planned_calls, limit), "processed": total, "calls": calls,
+            "already_valid": already, "unresolved": unresolved, "index_file_id": INDEX_FILE_ID}

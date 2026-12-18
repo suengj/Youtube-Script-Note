@@ -103,13 +103,11 @@ def get_provider() -> Any:
     global _PROVIDER
     with _PROVIDER_LOCK:
         if _PROVIDER is None:
-            route = os.getenv("P03_CLASSIFY_ROUTE", "decider-first")
-            if route == "decider-first":
-                _PROVIDER = DeciderFirstProvider()
-            elif route == "jev-1.13":
-                _PROVIDER = JevProvider()
-            else:
+            routes = {"decider-first": DeciderFirstProvider, "jev-1.13": JevProvider}
+            factory = routes.get(os.getenv("P03_CLASSIFY_ROUTE", "decider-first"))
+            if factory is None:
                 raise JevConfigError("invalid P03_CLASSIFY_ROUTE")
+            _PROVIDER = factory()
         return _PROVIDER
 
 

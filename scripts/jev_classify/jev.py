@@ -143,6 +143,17 @@ def _validate_bearer(key: str, source: str) -> None:
         raise JevConfigError(f"invalid bearer credential in {source}")
 
 
+class _NoProviderRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None  # Let urllib surface the original status without a second request.
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _open_provider(request, *, timeout):
+    return urllib.request.build_opener(_NoProviderRedirect()).open(request, timeout=timeout)
+
+
 def _read_body(response, deadline):
     _remaining(deadline)
     if not isinstance(response, http.client.HTTPResponse):
@@ -174,27 +185,30 @@ def _exchange(opener, request, deadline, inspect_429):
             return exc.code, b""
 
 
-def _request_body(opener, request, timeout, deadline, on_request, *, inspect_429=False):
-    _remaining(deadline)
-    end = time.monotonic() + timeout
-    if deadline is not None:
-        end = min(end, deadline)
-    if on_request is not None:
-        on_request()
-
+def _before_deadline(operation, deadline):
+    if deadline is None:
+        return operation()
     result = Future()
 
-    def fetch():
+    def run():
         try:
-            result.set_result(_exchange(opener, request, end, inspect_429))
+            result.set_result(operation())
         except BaseException as exc:
             result.set_exception(exc)
 
-    # The transport owns its response and cleanup. A blocked open, read, or close
-    # must release the caller at the deadline so it can persist completed work.
-    Thread(target=fetch, name="jev-http", daemon=True).start()
+    # The worker owns its transport and cleanup after the caller's wait expires.
+    Thread(target=run, name="jev-read", daemon=True).start()
+    return result.result(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def _request_body(opener, request, timeout, deadline, on_request, *, inspect_429=False):
+    _remaining(deadline)
+    end = min(time.monotonic() + timeout, deadline if deadline is not None else math.inf)
+    request.add_unredirected_header("Authorization", request.headers.pop("Authorization"))
+    if on_request is not None:
+        on_request()
     try:
-        reply = result.result(timeout=max(0.0, end - time.monotonic()))
+        reply = _before_deadline(lambda: _exchange(opener, request, end, inspect_429), end)
         _remaining(end)
         return reply
     except Exception as exc:
@@ -259,7 +273,7 @@ class JevProvider:
             raise JevConfigError(f"{BASE_URL_ENV} must use HTTPS with an allowed host")
         self.timeout = timeout
         self.usage = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or _open_provider
         path = key_file or os.environ.get(KEY_FILE_ENV)
         if not path:
             raise JevConfigError(f"{KEY_FILE_ENV} is not set")
@@ -275,7 +289,9 @@ class JevProvider:
     def __repr__(self) -> str:
         return f"JevProvider(model={self.model!r}, base_url={self.base_url!r})"
 
-    def _post(self, body: dict[str, Any], deadline, on_request) -> dict[str, Any]:
+    def classify_detail(self, text: str, *, deadline: float | None = None,
+                        on_request: Callable[[], None] | None = None) -> tuple[dict[str, int], str, dict[str, Any]]:
+        body = {"state": build_state(text), "model": self.model, "questions": build_questions()}
         request = urllib.request.Request(
             f"{self.base_url}/v1/systemone", data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
             headers={"Authorization": f"Bearer {self._key}", "Content-Type": "application/json",
@@ -283,12 +299,7 @@ class JevProvider:
         status, raw = _request_body(self._opener, request, self.timeout, deadline, on_request)
         if status is not None:
             raise JevHTTPError(f"JEV HTTP status {status}")
-        return _decode_response(raw)
-
-    def classify_detail(self, text: str, *, deadline: float | None = None,
-                        on_request: Callable[[], None] | None = None) -> tuple[dict[str, int], str, dict[str, Any]]:
-        body = {"state": build_state(text), "model": self.model, "questions": build_questions()}
-        payload = self._post(body, deadline, on_request)
+        payload = _decode_response(raw)
         if self.model == OVER_LIMIT_MODEL and payload.get("model") != self.model:
             raise JevModelError("JEV returned an unexpected model")
         return self._parse_response(payload, self._key, self.usage)
@@ -414,12 +425,11 @@ class _DeciderQuota:
                 now = self.clock()
                 day = time.strftime("%Y-%m-%d", time.gmtime(now))
                 state = _read_quota(self.path, day)
-                if exhausted_day is not None:
-                    if exhausted_day == day:
-                        state["exhausted"] = True
-                        _save_quota(self.path, state)
-                    return None, 0
-                if state["exhausted"] or state["used"] >= DECIDER_DAILY_TOTAL or state["p03_used"] >= self.limit:
+                if exhausted_day == day:
+                    state["exhausted"] = True
+                    _save_quota(self.path, state)
+                if (exhausted_day is not None or state["exhausted"] or state["used"] >= DECIDER_DAILY_TOTAL
+                        or state["p03_used"] >= self.limit):
                     return None, 0
                 delay = state["next_at"] - now
                 if delay > 0:
@@ -451,7 +461,7 @@ class DeciderFirstProvider:
 
     def __init__(self, *, opener=None, clock=None, sleep=None):
         self.prompt_version = classifier_identity(self.name, self.model)[2]
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or _open_provider
         self._clock = clock or time.time
         self._sleep = sleep or time.sleep
         self.usage = {"requests": 0, "input_tokens": 0, "output_tokens": 0}

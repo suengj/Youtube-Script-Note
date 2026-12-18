@@ -6,8 +6,10 @@ import io
 import json
 import time
 import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from email.message import Message
 from threading import Barrier, Event
 from types import SimpleNamespace
 
@@ -50,7 +52,8 @@ def route_env(tmp_path, monkeypatch):
     monkeypatch.setenv("P03_DECIDER_DAILY_LIMIT", "1")
     monkeypatch.delenv("P03_CLASSIFY_ROUTE", raising=False)
     monkeypatch.setattr(classify, "_PROVIDER", None)
-    monkeypatch.setattr(jev.urllib.request, "urlopen", lambda *a, **k: pytest.fail("unstubbed provider call"))
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open",
+                        lambda *a, **k: pytest.fail("unstubbed provider call"))
     return quota
 
 
@@ -62,7 +65,7 @@ def test_default_route_keeps_legacy_key_and_routes_only_new_bytes(route_env, tmp
         sent.append((request.full_url, body))
         return response(body["model"])
 
-    monkeypatch.setattr(jev.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(jev, "_open_provider", opener)
     source = tmp_path / "note.md"
     source.write_bytes(note())
     index = tmp_path / "index.json"
@@ -81,6 +84,83 @@ def test_default_route_keeps_legacy_key_and_routes_only_new_bytes(route_env, tmp
     assert (entry["classifier"], entry["model"]) == ("openrouter", DECIDER)
     assert classify.classify_if_needed(source, index).action == "cached"
     assert len(sent) == 2
+
+
+@pytest.mark.parametrize("route", ["decider", "fallback", "rollback"])
+@pytest.mark.parametrize("status,header,target", [
+    (301, "Location", "//elsewhere.test/redirected"),
+    (302, "Location", "https://elsewhere.test/redirected"),
+    (302, "URI", "https://elsewhere.test/redirected"),
+    (302, "Location", "http://elsewhere.test/redirected"),
+    (302, "Location", "/redirected"),
+    (302, "Location", "https://elsewhere.test:444/redirected"),
+    (302, "Location", "https://[invalid"),
+    (302, "Location", "ftp://elsewhere.test/redirected"),
+    (302, "Location", ""),
+    (303, "Location", "https://elsewhere.test/redirected"),
+    (307, "Location", "https://elsewhere.test/redirected"),
+    (308, "Location", "https://elsewhere.test/redirected"),
+])
+def test_bearer_requests_do_not_follow_redirects(route_env, monkeypatch, route, status, header, target):
+    jev_url = f"{jev.DEFAULT_BASE_URL}/v1/systemone"
+    primary = jev.OR_URL if route == "decider" else jev_url
+    if route == "fallback":
+        monkeypatch.delenv("OPENROUTER_API_KEY")
+    opened, charged = [], []
+
+    def open_https(handler, request):
+        opened.append(request.full_url)
+        headers = Message()
+        if request.full_url == primary:
+            expected = "decider-test-key" if route == "decider" else "jev-test-key"
+            assert request.get_header("Authorization") == f"Bearer {expected}"
+            headers[header] = target
+            body, code = io.BytesIO(), status
+        else:
+            body, code = response(FALLBACK), 200
+        reply = urllib.response.addinfourl(body, headers, request.full_url, code)
+        reply.msg = str(code)
+        return reply
+
+    monkeypatch.setattr(urllib.request, "getproxies", dict)
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", open_https)
+    monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", open_https)
+    provider = jev.JevProvider() if route == "rollback" else jev.DeciderFirstProvider()
+
+    if route == "decider":
+        details = provider.classify_detail("source", on_request=lambda: charged.append(True))[2]
+        assert details["fallback_reason"] == f"decider error: HTTP {status}"
+        assert opened == [primary, jev_url] and len(charged) == 2
+        assert json.loads(route_env.read_bytes())["used"] == 1
+    else:
+        with pytest.raises(jev.JevHTTPError, match=f"HTTP status {status}"):
+            provider.classify_detail("source", on_request=lambda: charged.append(True))
+        assert opened == [primary] and len(charged) == 1
+        assert not route_env.exists()
+
+
+@pytest.mark.parametrize("route", ["decider", "jev"])
+def test_bearer_header_stays_on_original_request_with_custom_opener(route_env, monkeypatch, route):
+    opened = []
+    model = DECIDER if route == "decider" else jev.JEV_MODEL
+
+    def open_https(handler, request):
+        opened.append(request.has_header("Authorization"))
+        headers = Message()
+        if len(opened) == 1:
+            headers["Location"] = "/redirected"
+            body, status = io.BytesIO(), 302
+        else:
+            body, status = response(model), 200
+        reply = urllib.response.addinfourl(body, headers, request.full_url, status)
+        reply.msg = str(status)
+        return reply
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", open_https)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+    provider = jev.DeciderFirstProvider(opener=opener) if route == "decider" else jev.JevProvider(opener=opener)
+    provider.classify_detail("source")
+    assert opened == [True, False]
 
 
 class FakeDrive:
@@ -153,7 +233,7 @@ def test_backfill_one_call_blocks_fallback_after_decider_failure(route_env, fake
         return io.BytesIO({"invalid-json": b"{", "non-object": b"[]",
                            "invalid-answers": json.dumps({"model": DECIDER}).encode()}[failure])
 
-    monkeypatch.setattr(jev.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(jev, "_open_provider", opener)
     assert classify_cli(["backfill-drive", "--max-calls", "1"]) == 0
     report = json.loads(capsys.readouterr().out)
 
@@ -241,7 +321,7 @@ def test_drive_runs_share_quota_and_both_models_are_cached(route_env, fake_drive
         calls.append(model)
         return response(model)
 
-    monkeypatch.setattr(jev.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(jev, "_open_provider", opener)
     monkeypatch.setenv("P03_JEV_CLASSIFY_ENABLED", "1")
     second = "ABCDEFGHIJK"
     fake_drive.data.update(first=note(), second=note(second))
@@ -353,7 +433,7 @@ def test_no_decider_request_for_disabled_missing_key_or_rollback(route_env, tmp_
         calls.append(model)
         return response(MISSING_MODEL if setting == "rollback" else model)
 
-    monkeypatch.setattr(jev.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(jev, "_open_provider", opener)
     source = tmp_path / "source.md"
     source.write_bytes(note())
     outcome = classify.classify_if_needed(source, tmp_path / "index.json")
@@ -381,7 +461,7 @@ def test_malformed_bearer_key_is_rejected_before_request(route_env, tmp_path, mo
         conn.putheader("Authorization", request.get_header("Authorization"))
         return response(json.loads(request.data)["model"])
 
-    monkeypatch.setattr(jev.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(jev, "_open_provider", opener)
     source, index = tmp_path / "source.md", tmp_path / "index.json"
     source.write_bytes(note())
     outcome = classify.classify_if_needed(source, index)
