@@ -1,7 +1,9 @@
 import hashlib
 import json
 import os
+import socket
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -213,6 +215,67 @@ def test_slow_retry_read_cannot_start_classification_after_cap(drive_ops, monkey
     monkeypatch.setattr(jd, "_classify_bytes", lambda *a, **k: pytest.fail("classification started after cap"))
     report = jd._run(drive, [], deadline=100, classify_deadline=10, provider=_Provider())
     assert report["calls"] == 0
+
+
+@pytest.mark.parametrize("operation", ["get", "get_media"])
+@pytest.mark.parametrize("failure,finished_at", [pytest.param(TimeoutError, 5, id="early-timeout"),
+                                                pytest.param(socket.timeout, 10, id="socket-timeout"),
+                                                pytest.param(None, 10, id="late-response"),
+                                                pytest.param(ConnectionResetError, 5, id="connection-reset")])
+def test_retry_download_failure_preserves_completed_work(drive_ops, monkeypatch, operation, failure, finished_at):
+    drive, backups = drive_ops
+    initial = empty_index()
+    for fid, vid in [("earlier", "ABCDEFGHIJK"), ("broken", "LMNOPQRSTUV"), ("later", "QRSTU123456")]:
+        entry = _entry(vid)
+        entry.update(stale=True, error="previous failure", cache_key=None, lineage={"drive_file_ids": [fid]})
+        initial["entries"][vid] = entry
+        drive.meta[fid] = {"id": fid, "name": f"{fid}.md"}
+        drive.data[fid] = _md(vid)
+    initial_raw = serialize(initial)
+    drive.data[jd.INDEX_FILE_ID] = initial_raw
+    drive.meta[jd.INDEX_FILE_ID] = drive._metadata(initial_raw, 1)
+    clock = [0]
+    transport = SimpleNamespace(timeout=60)
+    write_deadlines = []
+    perform = getattr(_Files, operation)
+    upload = jd._upload
+
+    def fail_request(files, fileId, **kwargs):
+        if fileId != "broken":
+            return perform(files, fileId, **kwargs)
+
+        def execute():
+            assert transport.timeout == 10
+            clock[0] = finished_at
+            if failure is not None:
+                raise failure("retry read failed")
+            return perform(files, fileId, **kwargs).execute()
+
+        return SimpleNamespace(http=transport, execute=execute)
+
+    def record_upload(*args, deadline, **kwargs):
+        write_deadlines.append(deadline)
+        return upload(*args, deadline=deadline, **kwargs)
+
+    monkeypatch.setattr(_Files, operation, fail_request)
+    monkeypatch.setattr(jd, "_upload", record_upload)
+    monkeypatch.setattr(jd.time, "monotonic", lambda: clock[0])
+    report = jd._run(drive, [("new", "new.md", _md("p8rphwT9g-A"))], provider=_Provider(),
+                     deadline=30, classify_deadline=10)
+
+    assert transport.timeout == 60
+    assert write_deadlines == [30]
+    assert backups == [initial_raw]
+    entries = json.loads(drive.data[jd.INDEX_FILE_ID])["entries"]
+    assert entries["p8rphwT9g-A"]["error"] is None
+    assert entries["ABCDEFGHIJK"]["error"] is None
+    assert entries["LMNOPQRSTUV"] == initial["entries"]["LMNOPQRSTUV"]
+    if failure is None or issubclass(failure, TimeoutError):
+        assert entries["QRSTU123456"] == initial["entries"]["QRSTU123456"]
+        assert report["calls"] == report["ok"] == report["entries_written"] == 2
+    else:
+        assert entries["QRSTU123456"]["error"] is None
+        assert report["calls"] == report["ok"] == report["entries_written"] == 3
 
 
 def test_backfill_dry_run_has_no_provider_calls_or_writes(monkeypatch, drive_ops, capsys):

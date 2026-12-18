@@ -233,7 +233,7 @@ class JevProvider:
                         on_request: Callable[[], None] | None = None) -> tuple[dict[str, int], str, dict[str, Any]]:
         body = {"state": build_state(text), "model": self.model, "questions": build_questions()}
         payload = self._post(body, deadline, on_request)
-        if self.model == OVER_LIMIT_MODEL and payload.get("model", self.model) != self.model:
+        if self.model == OVER_LIMIT_MODEL and payload.get("model") != self.model:
             raise JevModelError("JEV returned an unexpected model")
         return _parse_response(payload, self._key, self.usage)
 

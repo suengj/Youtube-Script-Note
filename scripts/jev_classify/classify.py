@@ -161,6 +161,7 @@ def classify_if_needed(
     drive_file_id: str | None = None,
     now: Callable[[], str] = _now,
     deadline: float | None = None,
+    on_request: Callable[[], None] | None = None,
 ) -> ClassifyOutcome:
     out = ClassifyOutcome()
     try:
@@ -211,7 +212,9 @@ def classify_if_needed(
     identity = (provider.name, provider.model, provider.prompt_version) if provider else ("jev", JEV_MODEL, "unconfigured")
     if provider is not None:
         def requested():
-            out.provider_calls = 1
+            if on_request is not None:
+                on_request()
+            out.provider_calls += 1
 
         try:
             body = raw.decode("utf-8-sig")

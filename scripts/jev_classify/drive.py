@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .classify import classify_if_needed, classify_enabled, matching_cache_key, resolve_identity
 from .index import INDEX_FILENAME, load_index, serialize, validate
+from .jev import JevError
 from .taxonomy import TAXONOMY_VERSION
 
 logger = logging.getLogger(__name__)
@@ -141,12 +142,13 @@ def _local_index(raw):
     return temp, path
 
 
-def _classify_bytes(raw, name, file_id, index_path, provider=None, deadline=None):
+def _classify_bytes(raw, name, file_id, index_path, provider=None, deadline=None, *, on_request=None):
     if deadline is not None and time.monotonic() >= deadline:
         raise _DeadlineExpired("JEV phase deadline reached before classification")
     path = index_path.parent / name
     path.write_bytes(raw)
-    return classify_if_needed(path, index_path, drive_file_id=file_id, provider=provider, deadline=deadline)
+    return classify_if_needed(path, index_path, drive_file_id=file_id, provider=provider, deadline=deadline,
+                              on_request=on_request)
 
 
 def _defer_upload(index, file_id, name, raw, provider=None):
@@ -198,6 +200,13 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
     processed = set()
     uploads_done = 0
     deferred = False
+
+    def count_request():
+        nonlocal calls
+        if max_calls is not None and calls >= max_calls:
+            raise JevError("classification provider call limit reached")
+        calls += 1
+
     try:
         for file_id, name, raw in uploads:
             if classify_deadline is not None and time.monotonic() >= classify_deadline:
@@ -206,11 +215,11 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
             if max_calls is not None and calls >= max_calls:
                 break
             try:
-                outcome = _classify_bytes(raw, name, file_id, index_path, provider, classify_deadline)
+                outcome = _classify_bytes(raw, name, file_id, index_path, provider, classify_deadline,
+                                          on_request=count_request)
             except _DeadlineExpired:
                 deferred = True
                 break
-            calls += outcome.provider_calls
             if outcome.action == "deferred":
                 deferred = True
                 break
@@ -238,12 +247,19 @@ def _run(drive, uploads, *, retries=True, max_calls=None, deadline=None,
                 try:
                     meta = _meta(drive, fid, classify_deadline)
                     raw = _bytes(_execute(drive.files().get_media(fileId=fid), classify_deadline))
-                    if classify_deadline is not None and time.monotonic() >= classify_deadline:
-                        break
-                    outcome = _classify_bytes(raw, meta.get("name") or "retry.md", fid, index_path, provider, classify_deadline)
+                    name = meta.get("name") or "retry.md"
+                except TimeoutError:
+                    break  # Use the rest of the phase for the index write.
+                except Exception as exc:
+                    logger.warning("JEV Drive retry download failed: %s", type(exc).__name__)
+                    continue
+                if classify_deadline is not None and time.monotonic() >= classify_deadline:
+                    break
+                try:
+                    outcome = _classify_bytes(raw, name, fid, index_path, provider, classify_deadline,
+                                              on_request=count_request)
                 except _DeadlineExpired:
                     break
-                calls += outcome.provider_calls
                 if outcome.action == "deferred":
                     break
                 visited += 1
@@ -346,19 +362,18 @@ def backfill_drive(*, dry_run=False, max_calls=None, all_sources=False, drive=No
         if planned_content.get(vid) != content_hash:
             planned_calls += 1
         planned_content[vid] = content_hash
-    if dry_run:
-        print(json.dumps({"would_call": min(planned_calls, max_calls or planned_calls),
-                          "already_valid": already, "unresolved": unresolved}, sort_keys=True))
-        return {"would_call": min(planned_calls, max_calls or planned_calls),
+    estimate = {"would_call": min(planned_calls, max_calls or planned_calls),
                 "already_valid": already, "unresolved": unresolved}
-    limit = max_calls if max_calls is not None else len(work)
+    if dry_run:
+        print(json.dumps(estimate, sort_keys=True))
+        return estimate
     calls = total = 0
     for start in range(0, len(work), 100):
         chunk = work[start:start + 100]
-        report = _run(drive, chunk, retries=False, max_calls=limit - calls, provider=provider)
+        remaining = max_calls - calls if max_calls is not None else None
+        report = _run(drive, chunk, retries=False, max_calls=remaining, provider=provider)
         calls += report["calls"]
         total += report["processed_sources"]
-        if calls >= limit:
+        if max_calls is not None and calls >= max_calls:
             break
-    return {"would_call": min(planned_calls, limit), "processed": total, "calls": calls,
-            "already_valid": already, "unresolved": unresolved, "index_file_id": INDEX_FILE_ID}
+    return {**estimate, "processed": total, "calls": calls, "index_file_id": INDEX_FILE_ID}

@@ -20,6 +20,7 @@ from scripts.jev_classify.index import empty_index, serialize
 VID = "p8rphwT9g-A"
 DECIDER = "perplexity/pplx-decider-v1.3:free"
 FALLBACK = "jev-1.16.0"
+MISSING_MODEL = object()
 
 
 def note(vid=VID):
@@ -30,7 +31,10 @@ def response(model):
     answer = {"type": "score", "score": 2, "confidence": 0.9,
               "probabilities": {str(level): int(level == 2) for level in range(5)},
               "legend": {str(level): f"level {level}" for level in range(5)}}
-    return io.BytesIO(json.dumps({"model": model, "answers": dict.fromkeys(jev.SCORE_TOPICS, answer)}).encode())
+    payload = {"answers": dict.fromkeys(jev.SCORE_TOPICS, answer)}
+    if model is not MISSING_MODEL:
+        payload["model"] = model
+    return io.BytesIO(json.dumps(payload).encode())
 
 
 @pytest.fixture
@@ -112,6 +116,120 @@ def fake_drive(monkeypatch):
     monkeypatch.setattr(drive, "_upload", upload)
     monkeypatch.setattr(drive, "_backup", lambda *args: None)
     return service
+
+
+def set_backfill_manifest(fake_drive, monkeypatch, count):
+    items = []
+    for i in range(count):
+        file_id = f"file-{i:03d}"
+        fake_drive.data[file_id] = note(f"{i:011d}")
+        items.append({"drive_file_id": file_id})
+    monkeypatch.setattr("drive_api_sink.DriveApiSink",
+                        lambda service=None: SimpleNamespace(_drive=fake_drive, read_manifest=lambda: {"items": items}))
+
+
+@pytest.mark.parametrize("failure", ["daily-429", "http", "timeout", "connection", "truncated",
+                                    "invalid-json", "non-object", "invalid-answers"])
+def test_backfill_one_call_blocks_fallback_after_decider_failure(route_env, fake_drive, monkeypatch, capsys, failure):
+    set_backfill_manifest(fake_drive, monkeypatch, 2)
+    calls = []
+
+    def opener(request, timeout):
+        model = json.loads(request.data)["model"]
+        calls.append(model)
+        if model == FALLBACK:
+            return response(model)
+        if failure == "daily-429":
+            raise urllib.error.HTTPError(request.full_url, 429, "", {}, io.BytesIO(b"free-models-per-day"))
+        if failure == "http":
+            raise urllib.error.HTTPError(request.full_url, 503, "", {}, io.BytesIO(b"unavailable"))
+        if failure == "timeout":
+            raise TimeoutError
+        if failure == "connection":
+            raise urllib.error.URLError("connection reset")
+        if failure == "truncated":
+            return Truncated()
+        return io.BytesIO({"invalid-json": b"{", "non-object": b"[]",
+                           "invalid-answers": json.dumps({"model": DECIDER}).encode()}[failure])
+
+    monkeypatch.setattr(jev.urllib.request, "urlopen", opener)
+    assert classify_cli(["backfill-drive", "--max-calls", "1"]) == 0
+    report = json.loads(capsys.readouterr().out)
+
+    assert calls == [DECIDER]
+    assert report["calls"] == report["processed"] == 1
+    entries = fake_drive.entries()
+    assert set(entries) == {"00000000000"}
+    assert entries["00000000000"]["stale"] is True
+    assert entries["00000000000"]["cache_key"] is None
+    assert "call limit reached" in entries["00000000000"]["error"]
+    assert json.loads(route_env.read_bytes())["exhausted"] == (failure == "daily-429")
+
+
+@pytest.mark.parametrize("max_calls,success", [(2, True), (2, False), (None, True)])
+def test_backfill_counts_both_attempts_and_all_processes_every_source(route_env, fake_drive, monkeypatch,
+                                                                     max_calls, success):
+    set_backfill_manifest(fake_drive, monkeypatch, 2)
+    calls = []
+
+    def opener(request, timeout):
+        model = json.loads(request.data)["model"]
+        calls.append(model)
+        if model == DECIDER or not success:
+            raise TimeoutError
+        return response(model)
+
+    provider = jev.DeciderFirstProvider(opener=opener)
+    report = drive.backfill_drive(max_calls=max_calls, all_sources=max_calls is None,
+                                  drive=fake_drive, provider=provider)
+
+    assert calls == ([DECIDER, FALLBACK, FALLBACK] if max_calls is None else [DECIDER, FALLBACK])
+    assert report["calls"] == len(calls)
+    assert report["processed"] == len(calls) - 1
+    assert fake_drive.entries()["00000000000"]["stale"] == (not success)
+
+
+def test_backfill_carries_attempt_count_across_chunks(route_env, fake_drive, monkeypatch):
+    set_backfill_manifest(fake_drive, monkeypatch, 102)
+    calls = []
+
+    def opener(request, timeout):
+        model = json.loads(request.data)["model"]
+        calls.append(model)
+        if model == DECIDER:
+            raise TimeoutError
+        return response(model)
+
+    report = drive.backfill_drive(max_calls=102, drive=fake_drive, provider=jev.DeciderFirstProvider(opener=opener))
+
+    assert calls == [DECIDER] + [FALLBACK] * 101
+    assert report["calls"] == 102
+    assert report["processed"] == len(fake_drive.entries()) == 101
+
+
+def test_drive_retry_obeys_call_limit(route_env, fake_drive):
+    fake_drive.data["first"] = note()
+    drive._run(fake_drive, [("first", "first.md", note())], classify_deadline=0)
+    calls = []
+
+    def opener(request, timeout):
+        model = json.loads(request.data)["model"]
+        calls.append(model)
+        if model == DECIDER:
+            raise TimeoutError
+        return response(model)
+
+    provider = jev.DeciderFirstProvider(opener=opener)
+    report = drive._run(fake_drive, [], max_calls=1, provider=provider)
+
+    assert calls == [DECIDER]
+    assert report["calls"] == report["errors"] == 1
+    assert fake_drive.entries()[VID]["cache_key"] is None
+
+    report = drive._run(fake_drive, [], max_calls=1, provider=provider)
+    assert calls == [DECIDER, FALLBACK]
+    assert report["calls"] == report["ok"] == 1
+    assert fake_drive.entries()[VID]["cache_key"] is not None
 
 
 def test_drive_runs_share_quota_and_both_models_are_cached(route_env, fake_drive, tmp_path, monkeypatch, capsys):
@@ -232,7 +350,7 @@ def test_no_decider_request_for_disabled_missing_key_or_rollback(route_env, tmp_
     def opener(request, timeout):
         model = json.loads(request.data)["model"]
         calls.append(model)
-        return response(model)
+        return response(MISSING_MODEL if setting == "rollback" else model)
 
     monkeypatch.setattr(jev.urllib.request, "urlopen", opener)
     source = tmp_path / "source.md"
@@ -249,7 +367,7 @@ class Truncated(io.BytesIO):
 
 
 @pytest.mark.parametrize("http_status", [None, 429])
-def test_truncated_success_or_error_body_falls_back(route_env, http_status):
+def test_truncated_success_or_error_body_falls_back(route_env, tmp_path, http_status):
     calls = []
 
     def opener(request, timeout):
@@ -261,7 +379,12 @@ def test_truncated_success_or_error_body_falls_back(route_env, http_status):
             return Truncated()
         return response(model)
 
-    details = jev.DeciderFirstProvider(opener=opener).classify_detail("text")[2]
+    source = tmp_path / "source.md"
+    source.write_bytes(note())
+    index = tmp_path / "index.json"
+    outcome = classify.classify_if_needed(source, index, provider=jev.DeciderFirstProvider(opener=opener))
+    assert outcome.action == "classified" and outcome.provider_calls == 2
+    details = json.loads(index.read_bytes())["entries"][VID]["details"]
     assert calls == [DECIDER, FALLBACK]
     assert details["model"] == FALLBACK and details["fallback_reason"].startswith("decider error:")
     assert "decider-test-key" not in str(details)
@@ -299,6 +422,30 @@ def test_wrong_or_missing_decider_model_refuses_fallback(route_env, reported):
     assert calls == [DECIDER]
 
 
+@pytest.mark.parametrize("reported", [pytest.param(MISSING_MODEL, id="missing-field"),
+                                     None, "", jev.JEV_MODEL, FALLBACK + " ",
+                                     False, 116, [FALLBACK], {"name": FALLBACK}])
+def test_unverified_fallback_model_is_never_cached(route_env, tmp_path, monkeypatch, reported):
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    calls = []
+
+    def opener(request, timeout):
+        calls.append(json.loads(request.data)["model"])
+        return response(reported)
+
+    source = tmp_path / "source.md"
+    source.write_bytes(note())
+    index = tmp_path / "index.json"
+    outcome = classify.classify_if_needed(source, index, provider=jev.DeciderFirstProvider(opener=opener))
+
+    assert calls == [FALLBACK]
+    assert outcome.provider_calls == 1
+    assert outcome.action == "failed" and outcome.error.startswith("JevModelError:")
+    entry = json.loads(index.read_bytes())["entries"][VID]
+    assert entry["stale"] is True and entry["cache_key"] is None
+    assert entry["model"] != FALLBACK
+
+
 @pytest.mark.parametrize("consumed", [7, 10])
 def test_fallback_uses_remaining_deadline(route_env, fake_drive, monkeypatch, consumed):
     now = 50.0
@@ -317,7 +464,7 @@ def test_fallback_uses_remaining_deadline(route_env, fake_drive, monkeypatch, co
     provider = jev.DeciderFirstProvider(opener=opener)
     report = drive._run(fake_drive, [("first", "first.md", note())], provider=provider,
                         deadline=80.0, classify_deadline=60.0)
-    assert report["calls"] == 1
+    assert report["calls"] == len(sent)
     if consumed == 7:
         assert sent == [(DECIDER, 10.0), (FALLBACK, 3.0)]
         assert report["ok"] == 1 and fake_drive.entries()[VID]["model"] == FALLBACK
