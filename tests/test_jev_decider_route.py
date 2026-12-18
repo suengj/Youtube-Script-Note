@@ -4,10 +4,11 @@ import hashlib
 import http.client
 import io
 import json
+import time
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
@@ -361,6 +362,90 @@ def test_no_decider_request_for_disabled_missing_key_or_rollback(route_env, tmp_
     assert not route_env.exists()
 
 
+@pytest.mark.parametrize("separator", ["\n", "\r", "\r\n ", "\t", " ", "\x1b", "\x7f", "é", "한"],
+                         ids=["lf", "cr", "fold", "tab", "space", "control", "del", "latin1", "unicode"])
+@pytest.mark.parametrize("route", ["decider-first", "jev-1.13", "fallback"])
+def test_malformed_bearer_key_is_rejected_before_request(route_env, tmp_path, monkeypatch, route, separator):
+    key = f"secret-start{separator}secret-end"
+    monkeypatch.setenv("P03_CLASSIFY_ROUTE", "jev-1.13" if route == "jev-1.13" else "decider-first")
+    if route == "decider-first":
+        monkeypatch.setenv("OPENROUTER_API_KEY", key)
+    else:
+        monkeypatch.delenv("OPENROUTER_API_KEY")
+        (tmp_path / "jev-key").write_text(key + "\n", encoding="utf-8")
+
+    def opener(request, timeout):
+        # Run the stdlib's actual header serializer without opening a socket.
+        conn = http.client.HTTPConnection("unused.test")
+        conn.putrequest("POST", "/")
+        conn.putheader("Authorization", request.get_header("Authorization"))
+        return response(json.loads(request.data)["model"])
+
+    monkeypatch.setattr(jev.urllib.request, "urlopen", opener)
+    source, index = tmp_path / "source.md", tmp_path / "index.json"
+    source.write_bytes(note())
+    outcome = classify.classify_if_needed(source, index)
+
+    persisted = index.read_text()
+    assert "secret-start" not in persisted and "secret-end" not in persisted
+    assert outcome.action == "failed" and outcome.error.startswith("JevConfigError:")
+    assert outcome.provider_calls == 0 and not route_env.exists()
+
+
+@pytest.mark.parametrize("stage", ["open", "enter", "read", "close", "429-read", "http-error-close", "http-status"])
+@pytest.mark.parametrize("model", [DECIDER, FALLBACK])
+def test_provider_transport_exception_text_is_private(route_env, tmp_path, monkeypatch, stage, model):
+    if model == FALLBACK:
+        monkeypatch.delenv("OPENROUTER_API_KEY")
+    calls = []
+
+    class BrokenResponse(io.BytesIO):
+        def __enter__(self):
+            if stage == "enter":
+                raise failure
+            return super().__enter__()
+
+        def read(self):
+            if stage in {"read", "429-read"}:
+                raise failure
+            return super().read()
+
+        def close(self):
+            was_open = not self.closed
+            super().close()
+            if was_open and stage in {"close", "http-error-close"}:
+                raise failure
+
+    def opener(request, timeout):
+        attempted_model = json.loads(request.data)["model"]
+        calls.append(attempted_model)
+        if attempted_model != model:
+            return response(attempted_model)
+        if stage == "open":
+            raise failure
+        body = BrokenResponse(response(model).getvalue())
+        if stage == "http-status":
+            raise urllib.error.HTTPError(request.full_url, str(failure), "", {}, body)
+        if stage in {"429-read", "http-error-close"}:
+            status = 429 if stage == "429-read" else 503
+            raise urllib.error.HTTPError(request.full_url, status, str(failure), {}, body)
+        return body
+
+    failure = ValueError("secret from the bearer header")
+    source, index = tmp_path / "source.md", tmp_path / "index.json"
+    source.write_bytes(note())
+    provider = jev.DeciderFirstProvider(opener=opener)
+    outcome = classify.classify_if_needed(source, index, provider=provider)
+
+    assert "secret from the bearer header" not in index.read_text()
+    if model == DECIDER:
+        assert calls == [DECIDER, FALLBACK] and outcome.action == "classified"
+        assert not json.loads(route_env.read_bytes())["exhausted"]
+    else:
+        assert calls == [FALLBACK] and outcome.action == "failed"
+        assert outcome.error.startswith("JevHTTPError:")
+
+
 class Truncated(io.BytesIO):
     def read(self, *args):
         raise http.client.IncompleteRead(b"decider-test-key")
@@ -407,6 +492,18 @@ def test_daily_429_persists_at_restart(route_env, monkeypatch):
         assert provider.classify_detail("text")[2]["fallback_reason"] == reason
     assert calls == [DECIDER, FALLBACK, FALLBACK]
     assert json.loads(route_env.read_bytes())["exhausted"] is True
+
+
+def test_429_without_body_uses_fallback_without_exhausting_quota(route_env):
+    def opener(request, timeout):
+        model = json.loads(request.data)["model"]
+        if model == DECIDER:
+            raise urllib.error.HTTPError(request.full_url, 429, "", {}, None)
+        return response(model)
+
+    details = jev.DeciderFirstProvider(opener=opener).classify_detail("source")[2]
+    assert details["model"] == FALLBACK and details["fallback_reason"] == "decider error: HTTP 429"
+    assert not json.loads(route_env.read_bytes())["exhausted"]
 
 
 @pytest.mark.parametrize("reported", [None, FALLBACK, "perplexity/pplx-decider-v1.3-unpinned"])
@@ -471,6 +568,99 @@ def test_fallback_uses_remaining_deadline(route_env, fake_drive, monkeypatch, co
     else:
         assert sent == [(DECIDER, 10.0)]
         assert report["ok"] == 0 and fake_drive.entries()[VID]["stale"] is True
+
+
+@pytest.mark.parametrize("route,stage", [
+    ("decider", "open"), ("decider", "read"), ("decider", "429-read"), ("decider", "close"),
+    ("fallback", "open"), ("fallback", "read"), ("rollback", "read"),
+])
+def test_slow_exchange_leaves_time_to_write_completed_classifications(route_env, fake_drive, monkeypatch, route, stage):
+    if route == "fallback":
+        monkeypatch.delenv("OPENROUTER_API_KEY")
+    monkeypatch.setenv("P03_DECIDER_DAILY_LIMIT", "10")
+    started, release, closed = Event(), Event(), Event()
+    sent = []
+
+    def stall():
+        started.set()
+        release.wait(1.5)
+
+    class SlowResponse(io.BytesIO):
+        def read(self):
+            if stage in {"read", "429-read"}:
+                stall()  # A blocking read waiting for the full body/EOF.
+            return super().read()
+
+        def close(self):
+            if stage == "close":
+                stall()
+            super().close()
+            closed.set()
+
+    def opener(request, timeout):
+        model = json.loads(request.data)["model"]
+        sent.append(model)
+        if len(sent) == 1:
+            return response(model)
+        if stage == "open":
+            stall()
+        if stage == "429-read":
+            raise urllib.error.HTTPError(request.full_url, 429, "", {}, SlowResponse(b"free-models-per-day"))
+        return SlowResponse(response(model).getvalue())
+
+    wall_clock = iter([1797552000, 1797552003]).__next__
+    provider = (jev.JevProvider(opener=opener) if route == "rollback" else
+                jev.DeciderFirstProvider(opener=opener, clock=wall_clock))
+    second = "ABCDEFGHIJK"
+    start = time.monotonic()
+    try:
+        report = drive._run(fake_drive, [("first", "first.md", note()), ("second", "second.md", note(second))],
+                            provider=provider, deadline=start + 1.0, classify_deadline=start + 0.3)
+    finally:
+        release.set()
+
+    assert started.is_set() and closed.wait(1)
+    assert report["calls"] == 2 and report["ok"] == 1 and provider.usage["requests"] == 1
+    expected = {"decider": DECIDER, "fallback": FALLBACK, "rollback": jev.JEV_MODEL}[route]
+    assert sent == [expected, expected]
+    entries = fake_drive.entries()
+    assert entries[VID]["model"] == expected and entries[VID]["cache_key"]
+    assert entries[second]["stale"] and entries[second]["cache_key"] is None
+    if route == "decider":
+        assert json.loads(route_env.read_bytes())["used"] == 2
+        assert not json.loads(route_env.read_bytes())["exhausted"]
+
+
+def test_decider_request_timeout_allows_fallback_without_phase_deadline(route_env, monkeypatch):
+    monkeypatch.setattr(jev, "DEFAULT_TIMEOUT", 0.2)
+    release, closed = Event(), Event()
+    requests = []
+
+    class SlowResponse(io.BytesIO):
+        def read(self):
+            if not release.wait(1):
+                pytest.fail("the classification waited for the entire Decider response")
+            return super().read()
+
+        def close(self):
+            super().close()
+            closed.set()
+
+    def opener(request, timeout):
+        model = json.loads(request.data)["model"]
+        if model == DECIDER:
+            return SlowResponse(response(model).getvalue())
+        return response(model)
+
+    provider = jev.DeciderFirstProvider(opener=opener)
+    try:
+        details = provider.classify_detail("source", on_request=lambda: requests.append(True))[2]
+    finally:
+        release.set()
+
+    assert closed.wait(1)
+    assert details["model"] == FALLBACK and details["fallback_reason"] == "decider error: JevTimeoutError"
+    assert len(requests) == 2 and provider.usage["requests"] == 1
 
 
 def test_unaffordable_pacing_defers_and_persists_completed_and_cached_entries(route_env, fake_drive, monkeypatch):

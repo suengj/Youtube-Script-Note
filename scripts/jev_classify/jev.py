@@ -24,8 +24,10 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import Future
 from datetime import date
 from pathlib import Path
+from threading import Thread
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -136,6 +138,74 @@ def _remaining(deadline: float | None) -> float:
     return remaining
 
 
+def _validate_bearer(key: str, source: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", key):
+        raise JevConfigError(f"invalid bearer credential in {source}")
+
+
+def _read_body(response, deadline):
+    _remaining(deadline)
+    if not isinstance(response, http.client.HTTPResponse):
+        return response.read()
+    body = bytearray()
+    # Stop a real HTTP body that keeps making progress after its socket timeout was set.
+    while chunk := response.read1(65536):
+        _remaining(deadline)
+        body.extend(chunk)
+    if response.length:
+        raise http.client.IncompleteRead(b"", response.length)
+    return bytes(body)
+
+
+def _exchange(opener, request, deadline, inspect_429):
+    try:
+        with opener(request, timeout=_remaining(deadline)) as response:
+            return None, _read_body(response, deadline)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            if type(exc.code) is not int:
+                raise JevHTTPError("invalid provider HTTP status") from None
+            if inspect_429 and exc.code == 429 and exc.fp is not None:
+                try:
+                    # urllib wraps the original HTTPResponse in the HTTPError.
+                    return exc.code, _read_body(exc.fp, deadline)
+                except (OSError, http.client.HTTPException, ValueError):
+                    pass
+            return exc.code, b""
+
+
+def _request_body(opener, request, timeout, deadline, on_request, *, inspect_429=False):
+    _remaining(deadline)
+    end = time.monotonic() + timeout
+    if deadline is not None:
+        end = min(end, deadline)
+    if on_request is not None:
+        on_request()
+
+    result = Future()
+
+    def fetch():
+        try:
+            result.set_result(_exchange(opener, request, end, inspect_429))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    # The transport owns its response and cleanup. A blocked open, read, or close
+    # must release the caller at the deadline so it can persist completed work.
+    Thread(target=fetch, name="jev-http", daemon=True).start()
+    try:
+        reply = result.result(timeout=max(0.0, end - time.monotonic()))
+        _remaining(end)
+        return reply
+    except Exception as exc:
+        _remaining(deadline)
+        if (isinstance(exc, (TimeoutError, JevDeadlineError)) or
+                isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)):
+            raise JevTimeoutError("JEV request timed out") from None
+        # Transport exceptions can embed the Authorization header or response body.
+        raise JevHTTPError("JEV connection failed") from None
+
+
 def _decode_response(raw: bytes) -> dict[str, Any]:
     try:
         payload = json.loads(raw.decode("utf-8"))
@@ -196,10 +266,11 @@ class JevProvider:
         try:
             with open(os.path.expanduser(path), encoding="utf-8") as stream:
                 self._key = stream.read().strip()
-        except OSError as exc:
+        except (OSError, ValueError):
             raise JevConfigError(f"cannot read key file named by {KEY_FILE_ENV}") from None
         if not self._key:
             raise JevConfigError("JEV key file is empty")
+        _validate_bearer(self._key, KEY_FILE_ENV)
 
     def __repr__(self) -> str:
         return f"JevProvider(model={self.model!r}, base_url={self.base_url!r})"
@@ -209,24 +280,9 @@ class JevProvider:
             f"{self.base_url}/v1/systemone", data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
             headers={"Authorization": f"Bearer {self._key}", "Content-Type": "application/json",
                      "User-Agent": "youtube-script-note-jev-classify/1"})
-        timeout = min(self.timeout, _remaining(deadline))
-        if on_request is not None:
-            on_request()
-        try:
-            with self._opener(request, timeout=timeout) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            raise JevHTTPError(f"JEV HTTP status {exc.code}") from None
-        except TimeoutError:
-            _remaining(deadline)
-            raise JevTimeoutError("JEV request timed out") from None
-        except urllib.error.URLError as exc:
-            if isinstance(exc.reason, TimeoutError):
-                _remaining(deadline)
-                raise JevTimeoutError("JEV request timed out") from None
-            raise JevHTTPError("JEV connection failed") from None
-        except (OSError, http.client.HTTPException):
-            raise JevHTTPError("JEV connection failed") from None
+        status, raw = _request_body(self._opener, request, self.timeout, deadline, on_request)
+        if status is not None:
+            raise JevHTTPError(f"JEV HTTP status {status}")
         return _decode_response(raw)
 
     def classify_detail(self, text: str, *, deadline: float | None = None,
@@ -235,53 +291,53 @@ class JevProvider:
         payload = self._post(body, deadline, on_request)
         if self.model == OVER_LIMIT_MODEL and payload.get("model") != self.model:
             raise JevModelError("JEV returned an unexpected model")
-        return _parse_response(payload, self._key, self.usage)
+        return self._parse_response(payload, self._key, self.usage)
+
+    @staticmethod
+    def _parse_response(payload, key, usage_totals):
+        answers = payload.get("answers")
+        if not isinstance(answers, dict) or set(answers) != set(SCORE_TOPICS):
+            raise JevInvalidResponseError("JEV answers do not match the requested topics")
+        scores: dict[str, int] = {}
+        categories: dict[str, Any] = {}
+        top_levels: dict[str, int] = {}
+        for topic in SCORE_TOPICS:
+            answer = answers[topic]
+            try:
+                level = float(answer["score"])
+                confidence = float(answer["confidence"])
+                probs = {str(i): float(answer["probabilities"][str(i)]) for i in range(LEVEL_COUNT)}
+                legend = answer["legend"]
+                if answer.get("type") != "score" or not 0.0 <= level <= LEVEL_COUNT - 1 or not 0.0 <= confidence <= 1.0:
+                    raise ValueError
+                if any(not 0.0 <= p <= 1.0 for p in probs.values()):
+                    raise ValueError
+                top_levels[topic] = max(range(LEVEL_COUNT), key=lambda i: (probs[str(i)], -i))
+                level_text = str(legend[str(top_levels[topic])]).replace(key, "[redacted]")
+            except (KeyError, TypeError, ValueError, OverflowError):
+                raise JevInvalidResponseError(f"JEV answer for {topic} is malformed") from None
+            scores[topic] = int(level / (LEVEL_COUNT - 1) * 100 + 0.5)  # half-up, deterministic
+            categories[topic] = {"level": round(level, 4), "confidence": round(confidence, 4),
+                                 "probabilities": {k: round(v, 4) for k, v in probs.items()},
+                                 "top_level": top_levels[topic], "top_level_text": level_text}
+        # other_unknown: 100 only when the most probable level of every category is level 0.
+        scores["other_unknown"] = 100 if all(level == 0 for level in top_levels.values()) else 0
+        best = max(SCORE_TOPICS, key=lambda t: (scores[t], -SCORE_TOPICS.index(t)))
+        reason = f"{best} L{top_levels[best]}: {categories[best]['top_level_text']}"
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        in_tok, out_tok = usage.get("input_tokens"), usage.get("output_tokens")
+        in_tok = in_tok if isinstance(in_tok, int) else 0
+        out_tok = out_tok if isinstance(out_tok, int) else 0
+        usage_totals["requests"] += 1
+        usage_totals["input_tokens"] += in_tok
+        usage_totals["output_tokens"] += out_tok
+        details = {"model_reported": str(payload.get("model", "")).replace(key, "[redacted]")[:64], "categories": categories,
+                   "usage": {"input_tokens": in_tok, "output_tokens": out_tok}}
+        return scores, reason.replace(key, "[redacted]")[:240], details
 
     def classify(self, text: str) -> tuple[dict[str, int], str]:
         scores, reason, _details = self.classify_detail(text)
         return scores, reason
-
-
-def _parse_response(payload, key, usage_totals):
-    answers = payload.get("answers")
-    if not isinstance(answers, dict) or set(answers) != set(SCORE_TOPICS):
-        raise JevInvalidResponseError("JEV answers do not match the requested topics")
-    scores: dict[str, int] = {}
-    categories: dict[str, Any] = {}
-    top_levels: dict[str, int] = {}
-    for topic in SCORE_TOPICS:
-        answer = answers[topic]
-        try:
-            level = float(answer["score"])
-            confidence = float(answer["confidence"])
-            probs = {str(i): float(answer["probabilities"][str(i)]) for i in range(LEVEL_COUNT)}
-            legend = answer["legend"]
-            if answer.get("type") != "score" or not 0.0 <= level <= LEVEL_COUNT - 1 or not 0.0 <= confidence <= 1.0:
-                raise ValueError
-            if any(not 0.0 <= p <= 1.0 for p in probs.values()):
-                raise ValueError
-            top_levels[topic] = max(range(LEVEL_COUNT), key=lambda i: (probs[str(i)], -i))
-            level_text = str(legend[str(top_levels[topic])]).replace(key, "[redacted]")
-        except (KeyError, TypeError, ValueError, OverflowError):
-            raise JevInvalidResponseError(f"JEV answer for {topic} is malformed") from None
-        scores[topic] = int(level / (LEVEL_COUNT - 1) * 100 + 0.5)  # half-up, deterministic
-        categories[topic] = {"level": round(level, 4), "confidence": round(confidence, 4),
-                             "probabilities": {k: round(v, 4) for k, v in probs.items()},
-                             "top_level": top_levels[topic], "top_level_text": level_text}
-    # other_unknown: 100 only when the most probable level of every category is level 0.
-    scores["other_unknown"] = 100 if all(level == 0 for level in top_levels.values()) else 0
-    best = max(SCORE_TOPICS, key=lambda t: (scores[t], -SCORE_TOPICS.index(t)))
-    reason = f"{best} L{top_levels[best]}: {categories[best]['top_level_text']}"
-    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
-    in_tok, out_tok = usage.get("input_tokens"), usage.get("output_tokens")
-    in_tok = in_tok if isinstance(in_tok, int) else 0
-    out_tok = out_tok if isinstance(out_tok, int) else 0
-    usage_totals["requests"] += 1
-    usage_totals["input_tokens"] += in_tok
-    usage_totals["output_tokens"] += out_tok
-    details = {"model_reported": str(payload.get("model", "")).replace(key, "[redacted]")[:64], "categories": categories,
-               "usage": {"input_tokens": in_tok, "output_tokens": out_tok}}
-    return scores, reason.replace(key, "[redacted]")[:240], details
 
 
 def _read_quota(path: Path, day: str) -> dict:
@@ -388,14 +444,6 @@ class _DeciderQuota:
         self._update(deadline, exhausted_day=day)
 
 
-def _decider_daily_429(exc):
-    try:
-        with exc:
-            return exc.code == 429 and b"per-day" in exc.read().lower()
-    except (OSError, http.client.HTTPException):
-        return False
-
-
 class DeciderFirstProvider:
     name = "openrouter"
     model = DECIDER_MODEL
@@ -413,6 +461,7 @@ class DeciderFirstProvider:
         key = os.getenv("OPENROUTER_API_KEY", "").strip()
         reason = "decider not configured"
         if key:
+            _validate_bearer(key, "OPENROUTER_API_KEY")
             quota = _DeciderQuota(self._clock, self._sleep)
             body = {"state": build_state(text), "model": self.model, "questions": build_questions(),
                     "provider": {"allow_fallbacks": False}}
@@ -422,29 +471,27 @@ class DeciderFirstProvider:
             day = quota.reserve(deadline)
             reason = "decider daily free limit reached"
             if day:
-                timeout = min(DEFAULT_TIMEOUT, _remaining(deadline))
-                if on_request is not None:
-                    on_request()
                 try:
-                    with self._opener(request, timeout=timeout) as response:
-                        payload = _decode_response(response.read())
-                    reported = payload.get("model")
-                    base = self.model.removesuffix(":free")
-                    if not isinstance(reported, str) or not (reported in (self.model, base) or
-                            re.fullmatch(re.escape(base) + r"-[0-9]{8}", reported)):
-                        raise JevModelError("Decider returned an unexpected model")
-                    scores, result, details = _parse_response(payload, key, self.usage)
-                    details.update(classifier=self.name, model=self.model)
-                    return scores, result, details
-                except JevModelError:
-                    raise
-                except urllib.error.HTTPError as exc:
-                    if _decider_daily_429(exc):
+                    status, raw = _request_body(self._opener, request, DEFAULT_TIMEOUT, deadline, on_request,
+                                                inspect_429=True)
+                    if status is None:
+                        payload = _decode_response(raw)
+                        reported = payload.get("model")
+                        base = self.model.removesuffix(":free")
+                        if not isinstance(reported, str) or not (reported in (self.model, base) or
+                                re.fullmatch(re.escape(base) + r"-[0-9]{8}", reported)):
+                            raise JevModelError("Decider returned an unexpected model")
+                        scores, result, details = JevProvider._parse_response(payload, key, self.usage)
+                        details.update(classifier=self.name, model=self.model)
+                        return scores, result, details
+                    if status == 429 and b"per-day" in raw.lower():
                         quota.exhaust(day, deadline)
                         reason = "decider daily free limit (HTTP 429)"
                     else:
-                        reason = f"decider error: HTTP {exc.code}"
-                except (JevInvalidResponseError, OSError, http.client.HTTPException) as exc:
+                        reason = f"decider error: HTTP {status}"
+                except (JevModelError, JevDeadlineError):
+                    raise
+                except (JevInvalidResponseError, JevHTTPError, JevTimeoutError) as exc:
                     reason = f"decider error: {type(exc).__name__}"
         _remaining(deadline)
         jev = JevProvider(model=OVER_LIMIT_MODEL, opener=self._opener)
