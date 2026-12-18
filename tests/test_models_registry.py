@@ -17,11 +17,15 @@ registry fails these checks instead of skipping them.
   ``environ``/``setdefault``/``getattr``, positional or keyword, aliased imports, ``or``
   defaults, env helpers), and the ``jev.py`` model pins and route models. Unparseable
   read shapes fail.
-* ``load_config`` returns its own dict, and no other code writes, pops or overrides a
-  bound key or env name.
+* ``load_config`` ends with ``return config`` and returns only its own dict; no code (not
+  even ``load_config`` outside that dict) writes, pops or overrides a bound key or env name.
 * Every model/provider hand-off (call argument, parameter default, class/instance
   attribute, dict entry, returned value) that carries a binding is listed in
-  ``MODEL_SITES`` and passes exactly the registry binding listed there.
+  ``MODEL_SITES`` and passes exactly the registry binding listed there; ``or`` defaults
+  after any read shape (call, subscript, ``config.NAME``) are registry defaults.
+* From each hand-off to the provider request (and the price and identity computed from
+  it), ``FORWARD_SITES`` fixes that the same parameter or ``self`` attribute is forwarded
+  unchanged; forwarding it anywhere unlisted, or storing that attribute elsewhere, fails.
 """
 import ast
 import copy
@@ -483,6 +487,11 @@ def load_config_writes(main_src, config_src):
     functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "load_config"]
     assert len(functions) == 1 and bindings_of(tree, "load_config") == 1, "expected one load_config()"
     func = functions[0]
+    # Every path ends in ``return config``: the last statement returns it, so no path falls off the end
+    # (None), and every other return is checked below.
+    last = func.body[-1]
+    assert isinstance(last, ast.Return) and isinstance(last.value, ast.Name) and last.value.id == "config", (
+        f"load_config must return config itself: it ends with {ast.unparse(last)[:80]!r}")
     initial = dict_literal(module_value(func, "config"), "load_config config")
     writes = {key: [("main.load_config", value, None)] for key, value in initial.items()}
     loops = loop_constants(func)
@@ -638,8 +647,41 @@ MODEL_SITES = {
     # cache identity: (provider.name, provider.model, ...) or ("jev", JEV_MODEL, "unconfigured")
     ("scripts/jev_classify/classify.py", "classify_if_needed", "cache_key", "#2"): (f"?|{JEV_SLOTS['JEV_MODEL']}",),
 }
+_STT, _CHAT = "stt_function_v3.py", "client.chat.completions.create"
+# The rest of each chain, from the MODEL_SITES hand-off to the provider request (and the price/identity
+# computed from the same value): (file, enclosing def, callee or "dict"/"attr", keyword or "#<position>")
+# -> what is forwarded at each occurrence, in source order: "param:<name>" (that parameter of the enclosing
+# function, never rebound), "self.<attr>" or "local:<name>" (a local bound once). In each function listed
+# here, handing a forwarded value to any unlisted site fails, and so does any store to a forwarded
+# ``self.<attr>`` that is not listed.
+FORWARD_SITES = {
+    # direct: main.run_direct_summary -> call_responses(model=) -> Responses request and its price
+    ("llm_responses.py", "call_responses", "client.responses.create", "model"): ("param:model",),
+    ("llm_responses.py", "call_responses", "_price", "#0"): ("param:model",),
+    # legacy main + fallback: MainLlmConfig.summarize -> summarize_with_chunking -> response_text_5mini -> once
+    (_STT, "summarize_with_chunking", "dict", "fallback_model"): ("param:fallback_model",),
+    (_STT, "summarize_with_chunking", "response_text_5mini", "model"): ("param:model",) * 3,
+    (_STT, "summarize_with_chunking", "response_text_5mini", "**"): ("local:llm_kwargs",) * 3,
+    (_STT, "response_text_5mini", "_response_text_5mini_once", "#2"): ("param:model", "param:fallback_model"),
+    (_STT, "response_text_5mini", "model_used_callback", "#0"): ("param:model", "param:fallback_model"),
+    (_STT, "_response_text_5mini_once", _CHAT, "model"): ("param:model",),
+    (_STT, "_response_text_5mini_once", "_estimate_llm_cost_usd", "#0"): ("param:model",),
+    # legacy preprocess: pre.minimize -> token_minimizer_chunked -> token_minimizer -> request
+    ("preprocess_backend.py", "CloudApiTranscriptPreprocessor.minimize", "stt.token_minimizer_chunked", "model"):
+        ("param:model",),
+    (_STT, "token_minimizer_chunked", "token_minimizer", "#4"): ("param:model",) * 3,
+    (_STT, "token_minimizer", _CHAT, "model"): ("param:model",),
+    # JEV / Decider: constructor model -> self.model -> request body, identity and reported details
+    (JEV_PATH, "rubric_hash", "dict", "model"): ("param:model",),
+    (JEV_PATH, "JevProvider.__init__", "attr", "model"): ("param:model",),
+    (JEV_PATH, "JevProvider.__init__", "classifier_identity", "#1"): ("param:model",),
+    (JEV_PATH, "JevProvider.classify_detail", "dict", "model"): ("self.model",),
+    (JEV_PATH, "DeciderFirstProvider.__init__", "classifier_identity", "#1"): ("self.model",),
+    (JEV_PATH, "DeciderFirstProvider.classify_detail", "dict", "model"): ("self.model",),
+    (JEV_PATH, "DeciderFirstProvider.classify_detail", "details.update", "model"): ("self.model", "local:jev.model"),
+}
 CONFIG_OWNERS = {("main.py", "load_config"), ("config.py", "get_config_dict")}  # the only writers of bound keys
-_PARSED, _SCOPED, _INDEX, _LOOPS = {}, {}, {}, {}  # caches; the scope/loop ones are keyed by id() of a parsed tree
+_PARSED, _SCOPED, _INDEX, _LOOPS, _PARENTS = {}, {}, {}, {}, {}  # caches; all but the first keyed by id() of a tree
 
 
 def parse(src):
@@ -779,13 +821,56 @@ def parameter_values(func, name, trees):
     return values
 
 
+def parents_of(tree):
+    return _cached(_PARENTS, tree, lambda root: {id(node): parent for node, _, _, parent in scoped(root)})
+
+
+def or_defaults(node, tree):
+    """Operands after ``node`` in ``node or <default> ...``, looking through .strip()/.lower()/str()."""
+    parents = parents_of(tree)
+    while True:
+        parent = parents.get(id(node))
+        outer = parents.get(id(parent))
+        if (isinstance(parent, ast.Attribute) and parent.attr in ("strip", "lower") and isinstance(outer, ast.Call)
+                and outer.func is parent and not outer.args and not outer.keywords):
+            node = outer
+        elif (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == "str"
+              and len(parent.args) == 1 and parent.args[0] is node):
+            node = parent
+        else:
+            break
+    if isinstance(parent, ast.BoolOp) and isinstance(parent.op, ast.Or):
+        return parent.values[[id(value) for value in parent.values].index(id(node)) + 1:]
+    return []
+
+
+def bound_read(node, tree, attrs):
+    """(kind, key, default, plain shape) of any read of a key, env name or config.py name, else None:
+    the call shapes of read_call, ``x[KEY]`` / ``os.environ[ENV]``, ``config.NAME`` and a bare NAME imported
+    from config."""
+    if isinstance(node, ast.Call):
+        return read_call(node)
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+        receiver = node.value
+        owner = receiver.id if isinstance(receiver, ast.Name) else getattr(receiver, "attr", None)
+        return "env" if owner == "environ" else "key", node.slice, None, True
+    if (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and node.attr in attrs
+            and isinstance(node.value, ast.Name)):
+        return "attr", ast.Constant(node.attr), None, True
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in attrs and any(
+            isinstance(top, ast.ImportFrom) and top.module == "config"
+            and any((alias.asname or alias.name) == node.id for alias in top.names) for top in ast.walk(tree)):
+        return "attr", ast.Constant(node.id), None, True
+    return None
+
+
 def check_secondary_defaults(registry, sources):
     """Every other default of a bound key, env name or config.py name, in any read shape, equals the registry."""
     tables, disabled = bound_defaults(registry)
     trees = {rel: parse(src) for rel, src in sorted(sources.items())}
     for rel, tree in trees.items():
         for node, qual, func, parent in scoped(tree):
-            read = read_call(node) if isinstance(node, ast.Call) else None
+            read = bound_read(node, tree, tables["attr"])
             if not read:
                 continue
             kind, key, default, plain = read
@@ -808,9 +893,7 @@ def check_secondary_defaults(registry, sources):
                 continue
             where = f"{where} {ast.unparse(node)}"
             assert plain, f"{where}: unsupported read shape"
-            defaults = [] if default is None else [default]
-            if isinstance(parent, ast.BoolOp) and isinstance(parent.op, ast.Or):  # read() or <default>
-                defaults += parent.values[parent.values.index(node) + 1:]
+            defaults = ([] if default is None else [default]) + or_defaults(node, tree)  # read or <default>
             for name in bound:
                 expected = tables[kind][name]
                 for value in defaults:
@@ -822,14 +905,36 @@ def check_secondary_defaults(registry, sources):
                     assert same(value.value, expected), f"{where}: default {value.value!r}, registry {expected!r}"
 
 
+def owned_writes(rel, tree):
+    """The nodes load_config_writes models: writes through load_config's ``config`` (its initial dict,
+    ``config[...] =`` and ``config.update({...})``) and the dict get_config_dict returns. Nothing else in
+    those two functions is exempt, so they cannot set an environment variable or another mapping."""
+    owned = set()
+    for top in tree.body:
+        if not (isinstance(top, ast.FunctionDef) and (rel, top.name) in CONFIG_OWNERS):
+            continue
+        if top.name == "get_config_dict":
+            owned |= {id(node.value) for node in ast.walk(top) if isinstance(node, ast.Return)
+                      and isinstance(node.value, ast.Dict)}
+            continue
+        owned.add(id(module_value(top, "config")))
+        for node in ast.walk(top):
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "config":
+                owned.add(id(node))
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "update"
+                  and isinstance(node.func.value, ast.Name) and node.func.value.id == "config"
+                  and len(node.args) == 1 and isinstance(node.args[0], ast.Dict)):
+                owned.add(id(node.args[0]))
+    return owned
+
+
 def check_bound_writes(registry, sources):
-    """Bound keys and env names are written only in main.load_config and config.get_config_dict."""
+    """Bound keys and env names are written only through load_config's own dict and get_config_dict."""
     tables, _ = bound_defaults(registry)
     bound = tables["key"].keys() | tables["env"].keys()
     for rel, src in sorted(sources.items()):
         tree = parse(src)
-        owned = {id(node) for top in tree.body if isinstance(top, ast.FunctionDef) and (rel, top.name) in CONFIG_OWNERS
-                 for node in ast.walk(top)}
+        owned = owned_writes(rel, tree)
         for node, qual, func, _ in scoped(tree):
             if id(node) in owned:
                 continue
@@ -844,7 +949,7 @@ def check_bound_writes(registry, sources):
                 if name in ("pop", "putenv", "unsetenv") and node.args:
                     written |= key_names(node.args[0], tree, func) or set()
             hit = sorted(written & bound)
-            assert not hit, f"{rel}:{node.lineno} {ast.unparse(node)[:120]}: writes {hit} outside load_config"
+            assert not hit, f"{rel}:{node.lineno} {ast.unparse(node)[:120]}: writes {hit} outside load_config's config"
 
 
 def binding_slots(registry):
@@ -856,6 +961,19 @@ def binding_slots(registry):
             if provider_env:
                 slots["key"][code["provider"]] = slots["env"][provider_env] = f"{where}.provider"
     return slots
+
+
+def _unwrap(node):
+    """``node`` without .strip()/.lower()/str() around it (the wrappers or_defaults looks through)."""
+    while isinstance(node, ast.Call) and not node.keywords:
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in ("strip", "lower") and not node.args:
+            node = func.value
+        elif isinstance(func, ast.Name) and func.id == "str" and len(node.args) == 1:
+            node = node.args[0]
+        else:
+            break
+    return node
 
 
 def slots_of(node, tree, func, slots, seen=()):
@@ -894,10 +1012,24 @@ def slots_of(node, tree, func, slots, seen=()):
         return frozenset().union(*(slots or {"?"} for slots in found)) if any(found) else none  # every binding
     if isinstance(node, ast.BoolOp):
         parts = [recurse(value) for value in node.values]
-        if isinstance(node.op, ast.Or) and not any(parts[1:]):
-            return parts[0]  # binding or <default>
-        assert not any(parts), f"conditional model expression {ast.unparse(node)}"
-        return none
+        if not any(parts):
+            return none
+        assert isinstance(node.op, ast.Or), f"conditional model expression {ast.unparse(node)}"
+        # Every operand may be the result: a binding carries its slot and None leaves it unset. A literal
+        # is a default only right after a direct read (check_secondary_defaults compares it with the
+        # registry); any other operand (a literal after an alias or field, a helper call) is a branch that
+        # carries no binding ("?").
+        found, direct_read = set(), False
+        for value, part in zip(node.values, parts):
+            if part:
+                found |= part
+                read = _unwrap(value)
+                direct_read = (isinstance(read, ast.Subscript)
+                               or (isinstance(read, ast.Call) and read_call(read) is not None))
+            elif not (isinstance(value, ast.Constant) and (
+                    value.value is None or (direct_read and type(value.value) is str))):
+                found.add("?")
+        return frozenset(found)
     if isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Starred)):  # containers carry their items
         return frozenset().union(*(recurse(item) for item in ([node.value] if isinstance(node, ast.Starred) else node.elts)))
     if isinstance(node, ast.IfExp):
@@ -966,6 +1098,77 @@ def check_model_sites(registry, sources, sites=None):
             assert passed == list(expected), f"model site {site}: code passes {passed}, registry binding {list(expected)}"
 
 
+def forwarded(node, tree, func):
+    """What an expression forwards: "param:<name>", "self.<attr>", "local:<name>[.<attr>]", else "-"."""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        if node.value.id == "self":
+            return f"self.{node.attr}"
+        owner = forwarded(node.value, tree, func)
+        return f"{owner}.{node.attr}" if owner.startswith("local:") else "-"
+    if isinstance(node, ast.Name) and func is not None:
+        args = func.args
+        params = {arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs + [args.vararg, args.kwarg] if arg}
+        values = bound_values(tree, func, node.id)
+        if node.id in params:
+            return f"param:{node.id}" if values == [None] else "-"
+        if len(values) == 1 and values[0] is not None:
+            return f"local:{node.id}"
+    return "-"
+
+
+def _shallow(value):
+    """Nodes of a site value, without the arguments of nested calls or the entries of nested dicts:
+    those are sites of their own."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, ast.Call):
+            stack.append(node.func)
+        elif not isinstance(node, ast.Dict):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def check_forward_sites(sources, sites=None):
+    """Each P03 model value reaches its provider request (and the price/identity built from it) unchanged."""
+    sites = FORWARD_SITES if sites is None else sites
+    sites = {site: expected for site, expected in sites.items() if site[0] in sources}
+    tracked, attrs = {}, set()
+    for (rel, qual, _, _), expected in sites.items():
+        tracked.setdefault((rel, qual), set()).update(expected)
+        attrs |= {(rel, qual.split(".")[0], value[len("self."):]) for value in expected if value.startswith("self.")}
+    found = {}
+    for rel in sorted({site[0] for site in sites}):
+        tree = parse(sources[rel])
+        for qual, callee, arg, value, func in model_sites(tree):
+            site = (rel, qual, callee, arg)
+            if site in sites:
+                found.setdefault(site, []).append(((value.lineno, value.col_offset), forwarded(value, tree, func)))
+                continue
+            carried = {forwarded(node, tree, func) for node in _shallow(value)} & tracked.get((rel, qual), set())
+            assert not carried, (f"unclassified forward site {rel}:{value.lineno} {qual} {callee} {arg}="
+                                 f"{ast.unparse(value)[:80]} forwards {sorted(carried)}")
+        # Every store to a forwarded self.<attr> is a listed plain assignment (no augmented, del or setattr).
+        for node, qual, _, parent in scoped(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr")
+                    and any(key[:2] == (rel, qual.split(".")[0]) for key in attrs)):
+                names = {arg.value for arg in node.args[1:2] if isinstance(arg, ast.Constant)}
+                assert len(node.args) > 1 and len(names) == 1, f"{rel}:{node.lineno} computed {ast.unparse(node)[:80]}"
+                target = next(iter(names))
+            elif (isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load)
+                  and isinstance(node.value, ast.Name) and node.value.id == "self"):
+                target = node.attr
+                if isinstance(parent, ast.Assign) and parent.targets == [node] and (rel, qual, "attr", target) in sites:
+                    continue
+            else:
+                continue
+            assert (rel, qual.split(".")[0], target) not in attrs, (
+                f"unlisted store {rel}:{node.lineno} {qual}: {ast.unparse(parent if isinstance(node, ast.Attribute) else node)[:80]}")
+    for site, expected in sites.items():
+        passed = [value for _, value in sorted(found.get(site, []))]
+        assert passed == list(expected), f"forward site {site}: code passes {passed}, expected {list(expected)}"
+
+
 def code_sources():
     sources = {}
     for path in sorted(ROOT.rglob("*.py")):
@@ -1009,6 +1212,7 @@ def check_jev_pin(registry, jev_src):
         assert same(registry_model(registry, model_id)["provider"], ROUTE_PROVIDERS[label.value]), (
             f"jev.py routes {model_id} as {label.value!r}")
     check_model_sites(registry, {JEV_PATH: jev_src})
+    check_forward_sites({JEV_PATH: jev_src})
 
 
 # --- checks against the real registry, manifest and code ---------------------------------
@@ -1038,6 +1242,7 @@ def test_code_defaults_match_registry(registry):
     check_secondary_defaults(registry, sources)
     check_bound_writes(registry, sources)
     check_model_sites(registry, sources)
+    check_forward_sites(sources)
 
 
 def test_jev_pin_matches_registry(registry):
@@ -1381,7 +1586,8 @@ ROUTE_MODELS = (("jev", JEV_MODEL), ("openrouter", DECIDER_MODEL), ("jev", OVER_
 
 
 def rubric_hash(model: str = JEV_MODEL) -> str:
-    return model
+    payload = {"questions": QUESTIONS, "model": model}
+    return digest(payload)
 
 
 class JevProvider:
@@ -1390,20 +1596,32 @@ class JevProvider:
 
     def __init__(self, *, opener=None, model: str = JEV_MODEL):
         self.model = model
+        self.prompt_version = classifier_identity(self.name, model)[2]
         self._opener = opener
 
     def classify_detail(self, text):
-        return {"state": text, "model": self.model}
+        body = {"state": text, "model": self.model, "questions": QUESTIONS}
+        return send(self._opener, body)
 
 
 class DeciderFirstProvider:
     name = "openrouter"
     model = DECIDER_MODEL
 
+    def __init__(self, *, opener=None):
+        self.prompt_version = classifier_identity(self.name, self.model)[2]
+        self._opener = opener
+
     def classify_detail(self, text):
-        body = {"state": text, "model": self.model}
+        body = {"state": text, "model": self.model, "questions": QUESTIONS}
+        if send(self._opener, body):
+            details = {}
+            details.update(classifier=self.name, model=self.model)
+            return details
         jev = JevProvider(model=OVER_LIMIT_MODEL, opener=self._opener)
-        return body, jev.classify_detail(text), jev.model
+        details = jev.classify_detail(text)
+        details.update(classifier=jev.name, model=jev.model)
+        return details
 '''
 
 LOAD_CONFIG_TAIL = "    return config\n"
@@ -1641,6 +1859,39 @@ CODE_DRIFT = [
      MAIN_SRC.replace("    return call_responses(", "    chosen = config.get('PREPROCESS_LLM_MODEL')\n    return call_responses(")
      .replace('model=config.get("DIRECT_LLM_MODEL", "gpt-6-luna")', "model=chosen"), None, None,
      f"code passes ['{LEGACY}.preprocess']"),
+    # Review round 3 P1: `or` defaults after subscript / attribute / imported-name reads, also through aliases.
+    *[(name, CONFIG_SRC, MAIN_SRC.replace(old, new), None, None, match) for name, old, new, match in (
+        ("subscript-or-fallback-provider", "config.get('MAIN_LLM_FALLBACK_PROVIDER') or None",
+         "config['MAIN_LLM_FALLBACK_PROVIDER'] or 'openai'", "default 'openai', registry ''"),
+        ("subscript-or-fallback-model", "config.get('MAIN_LLM_FALLBACK_MODEL') or None",
+         "config['MAIN_LLM_FALLBACK_MODEL'] or 'gpt-6.2-sol'", "default 'gpt-6.2-sol', registry ''"),
+        ("subscript-strip-or-default", "config.get('MAIN_LLM_FALLBACK_MODEL') or None",
+         "str(config['MAIN_LLM_FALLBACK_MODEL']).strip() or 'gpt-6.2-sol'", "default 'gpt-6.2-sol', registry ''"),
+        ("alias-or-default", "    fallback_model = config.get('MAIN_LLM_FALLBACK_MODEL') or None",
+         "    chosen = config['MAIN_LLM_FALLBACK_MODEL']\n    fallback_model = chosen or 'gpt-6.2-sol'",
+         f"'?|{LEGACY}.fallback'"),
+        ("field-or-default", "model=self.primary_model,", "model=self.primary_model or 'gpt-6.2-sol',",
+         f"code passes ['?|{LEGACY}.main']"))],
+    *[(name, CONFIG_SRC, MAIN_SRC, None, {"tool.py": src}, match) for name, src, match in (
+        ("environ-subscript-or", 'import os\nM = os.environ["PREPROCESS_LLM_MODEL"] or "x"\n', "default 'x'"),
+        ("config-attribute-or", 'import config\nM = config.MAIN_LLM_MODEL or "x"\n', "default 'x', registry 'gpt-6-luna'"),
+        ("imported-name-or", 'from config import MAIN_LLM_MODEL\nM = MAIN_LLM_MODEL or "x"\n',
+         "default 'x', registry 'gpt-6-luna'"))],
+    # Review round 3 P1: load_config itself may write nothing but its config dict.
+    *[(name, CONFIG_SRC, MAIN_SRC.replace("    config = {\n", f"    {line}\n    config = {{\n", 1), None, None,
+       f"writes {keys} outside load_config's config") for name, line, keys in (
+        ("load-config-sets-environ", "os.environ['PREPROCESS_LLM_MODEL'] = 'gpt-6.2-sol'", "['PREPROCESS_LLM_MODEL']"),
+        ("load-config-putenv", "os.putenv('MAIN_LLM_PROVIDER', 'xai')", "['MAIN_LLM_PROVIDER']"),
+        ("load-config-environ-update", "os.environ.update({'DIRECT_LLM_MODEL': 'x'})", "['DIRECT_LLM_MODEL']"),
+        ("load-config-environ-keywords", "os.environ.update(MAIN_LLM_MODEL='x')", "['MAIN_LLM_MODEL']"),
+        ("load-config-other-dict", "overrides = {'MAIN_LLM_MODEL': 'x'}", "['MAIN_LLM_MODEL']"),
+        ("load-config-environ-pop", "os.environ.pop('MAIN_LLM_FALLBACK_MODEL', None)", "['MAIN_LLM_FALLBACK_MODEL']"))],
+    # Review round 3 P1: every path of load_config returns config (no fall-through None).
+    *[(name, CONFIG_SRC, MAIN_SRC.replace(LOAD_CONFIG_TAIL, tail), None, None, "load_config must return config itself")
+      for name, tail in (("return-dropped", ""),
+                         ("return-only-in-branch", "    if config['VIDEO_WORKERS']:\n        return config\n"),
+                         ("return-then-log", "    if config['VIDEO_WORKERS']:\n        return config\n"
+                                            "    logger.info('no workers')\n"))],
     *[(name, CONFIG_SRC, MAIN_SRC, None, {"tool.py": src}, "unclassified model site tool.py") for name, src in (
         ("new-call-reads-key", "def f(client, config):\n    return client.responses.create(model=config['DIRECT_LLM_MODEL'])\n"),
         ("new-call-reads-env", "import os\n\n\ndef f(client):\n    return client.create(model=os.environ['PREPROCESS_LLM_MODEL'])\n"),
@@ -1656,6 +1907,7 @@ CODE_DRIFT = [
 @pytest.mark.parametrize("config_src,main_src,mutate,extra,match", [case[1:] for case in CODE_DRIFT],
                          ids=[case[0] for case in CODE_DRIFT])
 def test_code_default_check_rejects_drift(config_src, main_src, mutate, extra, match):
+    assert mutate or extra or (config_src, main_src) != (CONFIG_SRC, MAIN_SRC), "the case changes nothing"
     registry, _ = synthetic()
     if mutate:
         mutate(registry)
@@ -1699,17 +1951,137 @@ JEV_DRIFT = [
          f"code passes ['{CLASSIFY_USE}.pending_route.over_free_limit']"),
         ("rubric-default", "def rubric_hash(model: str = JEV_MODEL)", "def rubric_hash(model: str = DECIDER_MODEL)",
          f"code passes ['{CLASSIFY_USE}.pending_route.primary']"),
-        ("request-body-constant", 'body = {"state": text, "model": self.model}', 'body = {"state": text, "model": JEV_MODEL}',
-         "unclassified model site"),
+        ("request-body-constant", '"model": self.model, "questions": QUESTIONS}\n        return send',
+         '"model": JEV_MODEL, "questions": QUESTIONS}\n        return send', "unclassified model site"),
         ("instance-model-constant", "        self.model = model", "        self.model = JEV_MODEL",
-         "unclassified model site"))],
+         "unclassified model site"),
+        # Review round 3 P1: the model each provider finally requests is the one it was constructed with.
+        ("request-body-literal", '"model": self.model, "questions": QUESTIONS}\n        return send',
+         '"model": "jev-1.13.0", "questions": QUESTIONS}\n        return send',
+         f"forward site ('{JEV_PATH}', 'JevProvider.classify_detail', 'dict', 'model'): code passes ['-']"),
+        ("decider-body-literal", '"model": self.model, "questions": QUESTIONS}\n        if send',
+         '"model": "jev-1.16.0", "questions": QUESTIONS}\n        if send',
+         "'DeciderFirstProvider.classify_detail', 'dict', 'model'): code passes ['-']"),
+        ("request-body-dropped", '"model": self.model, "questions": QUESTIONS}\n        return send',
+         '"questions": QUESTIONS}\n        return send', "'JevProvider.classify_detail', 'dict', 'model'): code passes []"),
+        ("instance-model-literal", "        self.model = model", '        self.model = "jev-1.16.0"',
+         "'JevProvider.__init__', 'attr', 'model'): code passes ['-']"),
+        ("constructor-param-rebound", "        self.model = model", '        model = "jev-1.16.0"\n        self.model = model',
+         "'JevProvider.__init__', 'attr', 'model'): code passes ['-']"),
+        ("late-model-store", "        body = {\"state\": text, \"model\": self.model, \"questions\": QUESTIONS}\n        return send",
+         "        self.model = \"jev-1.13.0\"\n        body = {\"state\": text, \"model\": self.model, \"questions\": QUESTIONS}\n"
+         "        return send", "unlisted store"),
+        ("setattr-model-store", "        return send(self._opener, body)",
+         "        setattr(self, 'model', 'jev-1.13.0')\n        return send(self._opener, body)", "unlisted store"),
+        ("augmented-model-store", "        return send(self._opener, body)",
+         "        self.model += ''\n        return send(self._opener, body)", "unlisted store"),
+        ("decider-instance-store", "        self._opener = opener\n\n    def classify_detail(self, text):\n        body",
+         "        self._opener = opener\n        self.model = 'jev-1.16.0'\n\n    def classify_detail(self, text):\n        body",
+         "unlisted store"),
+        ("identity-literal", "classifier_identity(self.name, model)", "classifier_identity(self.name, 'jev-1.13.0')",
+         "'JevProvider.__init__', 'classifier_identity', '#1'): code passes ['-']"),
+        ("rubric-payload-literal", '"model": model}', '"model": "jev-1.13.0"}', "'rubric_hash', 'dict', 'model'): code passes ['-']"),
+        ("decider-reports-literal", "details.update(classifier=self.name, model=self.model)",
+         "details.update(classifier=self.name, model='pplx')", "code passes ['-', 'local:jev.model']"),
+        ("decider-model-handed-on", "        return details\n        jev",
+         "        log_model(self.model)\n        return details\n        jev", "unclassified forward site"))],
 ]
 
 
 @pytest.mark.parametrize("jev_src,mutate,match", [case[1:] for case in JEV_DRIFT], ids=[case[0] for case in JEV_DRIFT])
 def test_jev_pin_check_rejects_drift(jev_src, mutate, match):
+    assert mutate or jev_src != JEV_SRC, "the case changes nothing"
     registry, _ = synthetic()
     if mutate:
         mutate(registry)
     with pytest.raises(AssertionError, match=re.escape(match)):
         check_jev_pin(registry, jev_src)
+
+
+# Review round 3 P1: in-memory mutations of the real sources (the reviewer's reproductions and the sweep).
+# The forward chain needs no registry; the others run every code check against the real registry.
+REAL_FORWARD_DRIFT = [
+    ("responses-request-literal", "llm_responses.py", "model=model, instructions=instructions",
+     'model="gpt-6.2-sol", instructions=instructions',
+     "'call_responses', 'client.responses.create', 'model'): code passes ['-']"),
+    ("responses-price-literal", "llm_responses.py", "_price(\n            model, rec.input_tokens",
+     '_price(\n            "gpt-6-luna", rec.input_tokens', "'call_responses', '_price', '#0'): code passes ['-']"),
+    ("responses-model-rebound", "llm_responses.py", "    source_sha = hashlib",
+     '    model = "gpt-6.2-sol"\n    source_sha = hashlib', "code passes ['-']"),
+    ("responses-second-request", "llm_responses.py", "        rec.latency_s = round(time.monotonic() - started, 3)\n        rec.model_returned",
+     "        client.responses.retrieve(model)\n        rec.latency_s = round(time.monotonic() - started, 3)\n"
+     "        rec.model_returned", "unclassified forward site llm_responses.py"),
+    ("chat-request-literal", "stt_function_v3.py",
+     "        model = model,\n        messages = INPUT_MESSAGE\n    )\n\n    response_text = completion.choices[0].message.content"
+     "\n\n    usage = getattr(",
+     '        model = "gpt-6.2-sol",\n        messages = INPUT_MESSAGE\n    )\n\n    response_text = completion.choices[0]'
+     ".message.content\n\n    usage = getattr(",
+     "'_response_text_5mini_once', 'client.chat.completions.create', 'model'): code passes ['-']"),
+    ("chat-price-literal", "stt_function_v3.py", "_estimate_llm_cost_usd(model, pt, ct)",
+     '_estimate_llm_cost_usd("gpt-5-mini-2025-08-07", pt, ct)', "'_estimate_llm_cost_usd', '#0'): code passes ['-']"),
+    ("fallback-request-uses-primary", "stt_function_v3.py",
+     "_response_text_5mini_once(INPUT_QUERY, fallback_client, fallback_model)",
+     "_response_text_5mini_once(INPUT_QUERY, fallback_client, model)", "code passes ['param:model', 'param:model']"),
+    ("fallback-not-forwarded", "stt_function_v3.py", '"fallback_model": fallback_model,', '"fallback_model": None,',
+     "'summarize_with_chunking', 'dict', 'fallback_model'): code passes ['-']"),
+    ("summary-model-literal", "stt_function_v3.py", "return response_text_5mini(merge_query, client, model=model,",
+     'return response_text_5mini(merge_query, client, model="gpt-6.2-sol",', "'response_text_5mini', 'model'): code passes"),
+    ("preprocess-request-literal", "stt_function_v3.py",
+     "model = model,\n        messages = INPUT_MESSAGE\n    )\n\n    minimized_text",
+     'model = "gpt-6.2-sol",\n        messages = INPUT_MESSAGE\n    )\n\n    minimized_text',
+     "'token_minimizer', 'client.chat.completions.create', 'model'): code passes ['-']"),
+    ("preprocess-chunk-default", "stt_function_v3.py", "part = token_minimizer(INPUT_ROLE, INPUT_QUERY, chunk, client, model)",
+     "part = token_minimizer(INPUT_ROLE, INPUT_QUERY, chunk, client)", "'token_minimizer', '#4'): code passes"),
+    ("preprocess-backend-literal", "preprocess_backend.py", "            model=model,\n            token_limit",
+     '            model="gpt-5-nano-2025-08-07",\n            token_limit', "code passes ['-']"),
+    ("jev-request-literal", JEV_PATH,
+     '"model": self.model, "questions": build_questions()}', '"model": "jev-1.13.0", "questions": build_questions()}',
+     "'JevProvider.classify_detail', 'dict', 'model'): code passes ['-']"),
+    ("decider-request-literal", JEV_PATH,
+     '"model": self.model, "questions": build_questions(),', '"model": "jev-1.16.0", "questions": build_questions(),',
+     "'DeciderFirstProvider.classify_detail', 'dict', 'model'): code passes ['-']"),
+    ("jev-instance-literal", JEV_PATH, "        self.model = model\n", '        self.model = "jev-1.13.0"\n',
+     "'JevProvider.__init__', 'attr', 'model'): code passes ['-']"),
+]
+
+
+def _mutated(rel, old, new):
+    sources = code_sources()
+    assert sources[rel].count(old) == 1, f"{rel} no longer contains the mutated text exactly once"
+    sources[rel] = sources[rel].replace(old, new)
+    return sources
+
+
+def test_forward_sites_accept_real_code():
+    check_forward_sites(code_sources())
+
+
+@pytest.mark.parametrize("rel,old,new,match", [case[1:] for case in REAL_FORWARD_DRIFT],
+                         ids=[case[0] for case in REAL_FORWARD_DRIFT])
+def test_forward_sites_reject_real_drift(rel, old, new, match):
+    with pytest.raises(AssertionError, match=re.escape(match)):
+        check_forward_sites(_mutated(rel, old, new))
+
+
+REAL_CODE_DRIFT = [
+    ("fallback-provider-subscript-or", "config.get('MAIN_LLM_FALLBACK_PROVIDER') or None",
+     "config['MAIN_LLM_FALLBACK_PROVIDER'] or 'openai'", "default 'openai', registry ''"),
+    ("fallback-model-subscript-or", "config.get('MAIN_LLM_FALLBACK_MODEL') or None",
+     "config['MAIN_LLM_FALLBACK_MODEL'] or 'gpt-6.2-sol'", "default 'gpt-6.2-sol', registry ''"),
+    ("load-config-sets-environ", "    default_base = linux_run_root",
+     '    os.environ["PREPROCESS_LLM_MODEL"] = "gpt-6.2-sol"\n    default_base = linux_run_root',
+     "writes ['PREPROCESS_LLM_MODEL'] outside load_config's config"),
+    ("load-config-no-return", "    return config\n\ndef _create_llm_provider_client", "\ndef _create_llm_provider_client",
+     "load_config must return config itself"),
+]
+
+
+@pytest.mark.parametrize("old,new,match", [case[1:] for case in REAL_CODE_DRIFT], ids=[case[0] for case in REAL_CODE_DRIFT])
+def test_code_checks_reject_real_drift(registry, old, new, match):
+    sources = _mutated("main.py", old, new)
+    with pytest.raises(AssertionError, match=re.escape(match)):
+        check_code_defaults(registry, sources["config.py"], sources["main.py"])
+        check_secondary_defaults(registry, sources)
+        check_bound_writes(registry, sources)
+        check_model_sites(registry, sources)
+        check_forward_sites(sources)
