@@ -1,11 +1,14 @@
 """Ported from intelligence-library source_classify/tests/test_jev.py @ 2e02d7a (SUE-1327)."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import sys
 import urllib.error
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -157,6 +160,71 @@ def test_missing_or_empty_key_file_is_a_config_error(tmp_path, monkeypatch):
     with pytest.raises(JevConfigError) as info:
         JevProvider(key_file=str(tmp_path / "missing.txt"))
     assert "missing.txt" not in str(info.value)
+
+
+@pytest.mark.parametrize("raw", [b"secret\nsecond-line\n", b"secret\x00second-line", b"secret\xff"])
+def test_malformed_jev_key_file_is_a_private_config_error(tmp_path, raw):
+    key_file = tmp_path / "key.txt"
+    key_file.write_bytes(raw)
+    with pytest.raises(JevConfigError) as info:
+        JevProvider(key_file=str(key_file), opener=lambda *args: pytest.fail("unexpected request"))
+    assert "secret" not in str(info.value)
+
+
+@pytest.mark.parametrize("framing", ["length", "chunked", "eof"])
+@pytest.mark.parametrize("budget", ["ample", "phase", "request"])
+def test_http_response_framing_respects_absolute_deadline(key_file, monkeypatch, framing, budget):
+    from scripts.jev_classify.jev import JevDeadlineError
+
+    now = 10.0
+    closed = Event()
+    body = json.dumps(_payload(dict.fromkeys(SCORE_TOPICS, ZERO))).encode()
+    headers = {"length": f"Content-Length: {len(body)}\r\n".encode(),
+               "chunked": b"Transfer-Encoding: chunked\r\n", "eof": b"Connection: close\r\n"}
+    if framing == "chunked":
+        body = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+
+    class DrippingStream(io.BytesIO):
+        def read1(self, size):
+            nonlocal now
+            if budget != "ample":
+                now += 1
+                size = min(size, 1)
+            return super().read1(size)
+
+        def close(self):
+            super().close()
+            closed.set()
+
+    stream = DrippingStream(b"HTTP/1.1 200 OK\r\n" + headers[framing] + b"\r\n" + body)
+    http_response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda *args: stream))
+    http_response.begin()
+    monkeypatch.setattr("scripts.jev_classify.jev.time.monotonic", lambda: now)
+    provider = JevProvider(key_file=key_file, opener=lambda request, timeout: http_response, timeout=3)
+
+    if budget == "ample":
+        assert provider.classify_detail("source")[0]["other_unknown"] == 100
+    else:
+        phase_deadline = 12.0 if budget == "phase" else None
+        expected = JevDeadlineError if budget == "phase" else JevTimeoutError
+        with pytest.raises(expected) as info:
+            provider.classify_detail("source", deadline=phase_deadline)
+        assert type(info.value) is expected
+        assert provider.usage["requests"] == 0
+    assert closed.wait(1)
+
+
+def test_http_response_with_truncated_length_is_rejected(key_file):
+    body = json.dumps(_payload(dict.fromkeys(SCORE_TOPICS, ZERO))).encode()
+    stream = io.BytesIO(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body) + 1}\r\n\r\n".encode() + body)
+    http_response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda *args: stream))
+    http_response.begin()
+    provider = _provider(key_file, lambda request, timeout: http_response)
+
+    with pytest.raises(JevHTTPError):
+        provider.classify_detail("source")
+    assert stream.closed
+    assert provider.usage["requests"] == 0
 
 
 def test_base_url_from_env(key_file, monkeypatch):

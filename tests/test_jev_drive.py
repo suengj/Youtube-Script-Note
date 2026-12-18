@@ -1,7 +1,11 @@
 import hashlib
 import json
 import os
+import socket
 import time
+from threading import Event
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -201,18 +205,177 @@ def test_slow_retry_read_cannot_start_classification_after_cap(drive_ops, monkey
     drive.data[jd.INDEX_FILE_ID] = raw_index
     drive.meta[jd.INDEX_FILE_ID] = drive._metadata(raw_index, 1)
     drive.data["f1"] = _md("ABCDEFGHIJK")
+    drive.meta["f1"] = {"name": "one.md"}
     now = [0]
-    monkeypatch.setattr(jd, "_download", lambda *a, **k: (
-        drive.meta[jd.INDEX_FILE_ID], raw_index, index))
-    monkeypatch.setattr(jd, "_meta", lambda *a, **k: {"id": "f1", "name": "one.md"})
-    def slow_read(*a, **k):
-        now[0] = 20
-        return drive.data["f1"]
-    monkeypatch.setattr(jd, "_execute", slow_read)
+    get_media = _Files.get_media
+
+    def slow_read(files, fileId):
+        request = get_media(files, fileId)
+        if fileId == "f1":
+            def execute():
+                now[0] = 20
+                return request.execute()
+            return _Req(execute)
+        return request
+
+    monkeypatch.setattr(_Files, "get_media", slow_read)
     monkeypatch.setattr(jd.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(jd, "_classify_bytes", lambda *a, **k: pytest.fail("classification started after cap"))
     report = jd._run(drive, [], deadline=100, classify_deadline=10, provider=_Provider())
     assert report["calls"] == 0
+
+
+@pytest.mark.parametrize("operation", ["get", "get_media"])
+@pytest.mark.parametrize("failure,finished_at", [pytest.param(TimeoutError, 5, id="early-timeout"),
+                                                pytest.param(socket.timeout, 10, id="socket-timeout"),
+                                                pytest.param(None, 10, id="late-response"),
+                                                pytest.param(ConnectionResetError, 5, id="connection-reset")])
+def test_retry_download_failure_preserves_completed_work(drive_ops, monkeypatch, operation, failure, finished_at):
+    drive, backups = drive_ops
+    initial = empty_index()
+    for fid, vid in [("earlier", "ABCDEFGHIJK"), ("broken", "LMNOPQRSTUV"), ("later", "QRSTU123456")]:
+        entry = _entry(vid)
+        entry.update(stale=True, error="previous failure", cache_key=None, lineage={"drive_file_ids": [fid]})
+        initial["entries"][vid] = entry
+        drive.meta[fid] = {"id": fid, "name": f"{fid}.md"}
+        drive.data[fid] = _md(vid)
+    initial_raw = serialize(initial)
+    drive.data[jd.INDEX_FILE_ID] = initial_raw
+    drive.meta[jd.INDEX_FILE_ID] = drive._metadata(initial_raw, 1)
+    clock = [0]
+    transport = SimpleNamespace(timeout=60)
+    write_deadlines = []
+    perform = getattr(_Files, operation)
+    upload = jd._upload
+
+    def fail_request(files, fileId, **kwargs):
+        if fileId != "broken":
+            return perform(files, fileId, **kwargs)
+
+        def execute():
+            assert transport.timeout == 10
+            clock[0] = finished_at
+            if failure is not None:
+                raise failure("retry read failed")
+            return perform(files, fileId, **kwargs).execute()
+
+        return SimpleNamespace(http=transport, execute=execute)
+
+    def record_upload(*args, deadline, **kwargs):
+        write_deadlines.append(deadline)
+        return upload(*args, deadline=deadline, **kwargs)
+
+    monkeypatch.setattr(_Files, operation, fail_request)
+    monkeypatch.setattr(jd, "_upload", record_upload)
+    monkeypatch.setattr(jd.time, "monotonic", lambda: clock[0])
+    report = jd._run(drive, [("new", "new.md", _md("p8rphwT9g-A"))], provider=_Provider(),
+                     deadline=30, classify_deadline=10)
+
+    assert transport.timeout == 60
+    assert write_deadlines == [30]
+    assert backups == [initial_raw]
+    entries = json.loads(drive.data[jd.INDEX_FILE_ID])["entries"]
+    assert entries["p8rphwT9g-A"]["error"] is None
+    assert entries["ABCDEFGHIJK"]["error"] is None
+    assert entries["LMNOPQRSTUV"] == initial["entries"]["LMNOPQRSTUV"]
+    if failure is None or issubclass(failure, TimeoutError):
+        assert entries["QRSTU123456"] == initial["entries"]["QRSTU123456"]
+        assert report["calls"] == report["ok"] == report["entries_written"] == 2
+    else:
+        assert entries["QRSTU123456"]["error"] is None
+        assert report["calls"] == report["ok"] == report["entries_written"] == 3
+
+
+@pytest.mark.parametrize("operation,late_failure,authenticated", [
+    pytest.param("metadata", False, True, id="metadata-late-success"),
+    pytest.param("metadata", True, True, id="metadata-late-error"),
+    pytest.param("media", False, True, id="media-late-success"),
+    pytest.param("media", True, True, id="media-late-error"),
+    pytest.param("media", False, False, id="media-without-socket-timeout"),
+    pytest.param("refresh", True, True, id="credential-refresh"),
+    pytest.param("close", False, True, id="transport-cleanup"),
+])
+def test_blocked_retry_download_releases_drive_for_index_write(
+        drive_ops, monkeypatch, operation, late_failure, authenticated):
+    import httplib2
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    drive, backups = drive_ops
+    pending_vid, new_vid = "ABCDEFGHIJK", "LMNOPQRSTUV"
+    pending = _entry(pending_vid)
+    pending.update(stale=True, error="previous failure", cache_key=None, lineage={"drive_file_ids": ["slow"]})
+    index = empty_index()
+    index["entries"][pending_vid] = pending
+    initial_raw = drive.data[jd.INDEX_FILE_ID] = serialize(index)
+    drive.meta[jd.INDEX_FILE_ID] = drive._metadata(initial_raw, 1)
+    canonical_requests_during_retry = []
+    started, release, finished, closed = Event(), Event(), Event(), Event()
+    credentials = Credentials("test-token")
+    transport = {"credentials": credentials} if authenticated else {"http": httplib2.Http()}
+    api = build("drive", "v3", static_discovery=True, cache_discovery=False, **transport)
+    write_http = api._http.http if authenticated else api._http
+    retry_requests = []
+    close = httplib2.Http.close
+
+    def stall():
+        started.set()
+        try:
+            release.wait(1.4)
+            if late_failure:
+                raise ConnectionResetError("retry ended after cutoff")
+        finally:
+            finished.set()
+
+    def refresh(creds, request):
+        assert creds is not credentials
+        stall()
+
+    def close_transport(http):
+        if http is not write_http and operation == "close":
+            stall()
+        close(http)
+        if http is not write_http:
+            closed.set()
+
+    def request(http, uri, method, **kwargs):
+        url = urlsplit(uri)
+        file_id = url.path.rsplit("/", 1)[-1]
+        media = parse_qs(url.query).get("alt") == ["media"]
+        if file_id == "slow":
+            retry_requests.append((http, media, http.timeout))
+            if operation == "refresh":
+                return httplib2.Response({"status": "401"}), b""
+            if operation == ("media" if media else "metadata"):
+                stall()
+            return httplib2.Response({"status": "200"}), (
+                _md(pending_vid) if media else b'{"name":"slow.md"}')
+        assert file_id == jd.INDEX_FILE_ID and http is write_http
+        if started.is_set():
+            canonical_requests_during_retry.append(not finished.is_set())
+        return httplib2.Response({"status": "200"}), (
+            drive.data[file_id] if media else json.dumps(drive.meta[file_id]).encode())
+
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    monkeypatch.setattr(httplib2.Http, "close", close_transport)
+    monkeypatch.setattr(Credentials, "refresh", refresh)
+    monkeypatch.setattr(drive, "files", api.files)
+    start = time.monotonic()
+    try:
+        report = jd._run(drive, [("new", "new.md", _md(new_vid))], provider=_Provider(),
+                         classify_deadline=start + 0.25, deadline=start + 1.0)
+    finally:
+        release.set()
+
+    assert started.is_set() and finished.wait(1) and closed.wait(1)
+    assert canonical_requests_during_retry and all(canonical_requests_during_retry)
+    assert all(http is not write_http and 0 < timeout <= 0.25 for http, _, timeout in retry_requests)
+    assert [media for _, media, _ in retry_requests] == (
+        [False] if operation in {"metadata", "refresh"} else [False, True])
+    assert report["calls"] == report["ok"] == report["entries_written"] == 1
+    assert drive.writes == 1 and backups == [initial_raw]
+    entries = json.loads(drive.data[jd.INDEX_FILE_ID])["entries"]
+    assert entries[new_vid]["error"] is None and entries[pending_vid] == pending
 
 
 def test_backfill_dry_run_has_no_provider_calls_or_writes(monkeypatch, drive_ops, capsys):

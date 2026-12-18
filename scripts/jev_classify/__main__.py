@@ -20,9 +20,8 @@ import json
 import sys
 from pathlib import Path
 
-from .classify import UnresolvedSource, classify_paths, resolve_identity, retry_errors
-from .index import INDEX_FILENAME, cache_key, load_index
-from .taxonomy import TAXONOMY_VERSION
+from .classify import UnresolvedSource, classify_paths, matching_cache_key, resolve_identity, retry_errors
+from .index import INDEX_FILENAME, load_index
 
 
 def _sync_root(arg: str | None) -> Path:
@@ -55,10 +54,7 @@ def _state_sources(args: argparse.Namespace) -> list[Path]:
 
 
 def _plan(paths: list[Path], index_path: Path, force: bool) -> dict:
-    from .jev import JEV_MODEL, rubric_hash
-
     index, _ = load_index(index_path) if index_path.exists() else ({"entries": {}}, None)
-    prompt = f"jev-rubric-{rubric_hash()}"
     would = unresolved = missing = 0
     for path in paths:
         try:
@@ -70,9 +66,7 @@ def _plan(paths: list[Path], index_path: Path, force: bool) -> dict:
         except OSError:
             missing += 1
             continue
-        prev = index["entries"].get(vid) or {}
-        key = cache_key(hashlib.sha256(raw).hexdigest(), TAXONOMY_VERSION, "jev", JEV_MODEL, prompt)
-        if force or prev.get("error") or prev.get("cache_key") != key:
+        if force or not matching_cache_key(index["entries"].get(vid), hashlib.sha256(raw).hexdigest()):
             would += 1
     return {"dry_run": True, "sources": len(paths), "would_call": would, "unresolved": unresolved, "missing": missing}
 

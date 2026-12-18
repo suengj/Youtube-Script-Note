@@ -22,6 +22,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .index import INDEX_FILENAME, VIDEO_ID_RE, cache_key, load_index, update_index
+from .jev import (JEV_MODEL, JEV_SCORE_SEMANTICS, ROUTE_MODELS, DeciderFirstProvider, JevConfigError,
+                  JevDeadlineError, JevProvider, _remaining, classifier_identity)
 from .taxonomy import TAXONOMY_VERSION, TOPIC_IDS
 
 logger = logging.getLogger(__name__)
@@ -97,14 +99,34 @@ def resolve_identity(raw: bytes) -> tuple[str, str]:
 
 
 def get_provider() -> Any:
-    """Process-wide JevProvider (key from JEV_API_KEY_FILE); raises JevConfigError when not configured."""
+    """Process-wide provider for the selected P03 classification route."""
     global _PROVIDER
     with _PROVIDER_LOCK:
         if _PROVIDER is None:
-            from .jev import JevProvider
-
-            _PROVIDER = JevProvider()
+            routes = {"decider-first": DeciderFirstProvider, "jev-1.13": JevProvider}
+            factory = routes.get(os.getenv("P03_CLASSIFY_ROUTE", "decider-first"))
+            if factory is None:
+                raise JevConfigError("invalid P03_CLASSIFY_ROUTE")
+            _PROVIDER = factory()
         return _PROVIDER
+
+
+def matching_cache_key(entry, content_hash, taxonomy_version=TAXONOMY_VERSION, *, provider=None):
+    """Reuse any valid P03 route result for these bytes, including across rollback."""
+    if (not isinstance(entry, dict) or entry.get("error") or entry.get("stale")
+            or entry.get("content_hash") != content_hash or entry.get("taxonomy_version") != taxonomy_version):
+        return None
+    name, model = entry.get("classifier"), entry.get("model")
+    if provider is None or isinstance(provider, (JevProvider, DeciderFirstProvider)):
+        if (name, model) not in ROUTE_MODELS:
+            return None
+        identity = classifier_identity(name, model)
+    else:
+        identity = provider.name, provider.model, provider.prompt_version
+    if (name, model, entry.get("prompt_version")) != identity:
+        return None
+    key = cache_key(content_hash, taxonomy_version, *identity)
+    return key if entry.get("cache_key") == key else None
 
 
 def _lineage(previous: dict | None, drive_name: str, drive_file_id: str | None) -> dict[str, Any]:
@@ -121,7 +143,7 @@ def _lineage(previous: dict | None, drive_name: str, drive_file_id: str | None) 
 @dataclass
 class ClassifyOutcome:
     video_id: str = ""
-    action: str = "skipped"  # cached | classified | failed | unresolved | read_error
+    action: str = "skipped"  # cached | classified | failed | deferred | unresolved | read_error
     provider_calls: int = 0
     error: str = ""
 
@@ -136,6 +158,8 @@ def classify_if_needed(
     force: bool = False,
     drive_file_id: str | None = None,
     now: Callable[[], str] = _now,
+    deadline: float | None = None,
+    on_request: Callable[[], None] | None = None,
 ) -> ClassifyOutcome:
     out = ClassifyOutcome()
     try:
@@ -158,15 +182,17 @@ def classify_if_needed(
     previous = index["entries"].get(vid)
 
     error: str | None = None
-    try:
-        provider = provider or provider_factory()
-    except Exception as exc:  # missing/invalid key: no call made, entry marked for retry
-        provider = None
-        error = f"{type(exc).__name__}: {str(exc)[:200]}"
-
-    key = cache_key(content_hash, taxonomy_version, provider.name, provider.model, provider.prompt_version) if provider else None
-    if (not force and key and isinstance(previous, dict) and previous.get("cache_key") == key
-            and previous.get("content_hash") == content_hash and not previous.get("error")):
+    key = None
+    if not force and (provider is not None or provider_factory is get_provider):
+        key = matching_cache_key(previous, content_hash, taxonomy_version, provider=provider)
+    if not key and provider is None:
+        try:
+            provider = provider_factory()
+        except Exception as exc:  # missing/invalid key: no call made, entry marked for retry
+            error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        if provider is not None and not force:
+            key = matching_cache_key(previous, content_hash, taxonomy_version, provider=provider)
+    if key:
         out.action = "cached"
         lineage = _lineage(previous, drive_name, drive_file_id)
         if lineage != previous.get("lineage") or previous.get("source_url") != source_url:
@@ -181,19 +207,43 @@ def classify_if_needed(
         return out
 
     scores = details = reason = None
+    identity = (provider.name, provider.model, provider.prompt_version) if provider else ("jev", JEV_MODEL, "unconfigured")
     if provider is not None:
-        out.provider_calls = 1
+        def requested():
+            if on_request is not None:
+                on_request()
+            out.provider_calls += 1
+
         try:
-            if hasattr(provider, "classify_detail"):
-                scores, reason, details = provider.classify_detail(raw.decode("utf-8-sig"))
+            body = raw.decode("utf-8-sig")
+            if isinstance(provider, (JevProvider, DeciderFirstProvider)):
+                scores, reason, details = provider.classify_detail(body, deadline=deadline, on_request=requested)
             else:
-                scores, reason = provider.classify(raw.decode("utf-8-sig"))
+                remaining = _remaining(deadline)
+                timeout = getattr(provider, "timeout", None)
+                if timeout is not None and deadline is not None:
+                    provider.timeout = min(timeout, remaining)
+                try:
+                    requested()
+                    if hasattr(provider, "classify_detail"):
+                        scores, reason, details = provider.classify_detail(body)
+                    else:
+                        scores, reason = provider.classify(body)
+                finally:
+                    if timeout is not None and deadline is not None:
+                        provider.timeout = timeout
             _validate_scores(scores)
+            if isinstance(provider, DeciderFirstProvider):
+                identity = classifier_identity(details["classifier"], details["model"])
+            key = cache_key(content_hash, taxonomy_version, *identity)
+        except JevDeadlineError as exc:
+            out.action, out.error = "deferred", str(exc)
+            return out
         except Exception as exc:  # isolated: keep the stale entry, retry on the next run
             error = f"{type(exc).__name__}: {str(exc)[:200]}"
             scores = details = reason = None
 
-    from .jev import JEV_MODEL, JEV_SCORE_SEMANTICS
+    classifier_name, model, prompt_version = identity
 
     def apply(idx: dict) -> bool:
         prev = idx["entries"].get(vid)
@@ -208,9 +258,9 @@ def classify_if_needed(
                           "Classification failed; scores are placeholders."))[:240],
             "score_semantics": getattr(provider, "score_semantics", JEV_SCORE_SEMANTICS),
             "taxonomy_version": taxonomy_version,
-            "classifier": provider.name if provider else "jev",
-            "model": provider.model if provider else JEV_MODEL,
-            "prompt_version": provider.prompt_version if provider else (prev.get("prompt_version", "") if cached else "unconfigured"),
+            "classifier": classifier_name,
+            "model": model,
+            "prompt_version": prompt_version,
             "classified_at": now() if error is None else (prev.get("classified_at") if cached else now()),
             "stale": error is not None,
             "error": error,
@@ -230,8 +280,8 @@ def classify_if_needed(
         idx["entries"][vid] = entry
         idx["taxonomy_version"] = taxonomy_version
         if provider is not None and error is None:
-            idx["classifier_config"] = {"classifier": provider.name, "model": provider.model,
-                                        "prompt_version": provider.prompt_version}
+            idx["classifier_config"] = {"classifier": classifier_name, "model": model,
+                                        "prompt_version": prompt_version}
         return True
 
     update_index(index_path, apply)
