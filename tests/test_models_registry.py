@@ -7,14 +7,19 @@ Behaviour tests (decision D-Y1b): each P03 request path runs the real code with 
 loaded and every provider transport stubbed: direct Responses, legacy main and fallback,
 legacy preprocess, JEV, and the Decider-first route with its over-limit JEV fallback. Each
 asserts the model in the request actually sent, and in the cost and identity records the code
-writes, equals the registry value. Model bindings run twice: with no bound variable set (code
-defaults) and with every bound variable exported at its registry value.
+writes, equals the registry value. Transcript runs start at the CLI (``main.main``), so the
+config travels the real hand-off: load_config -> main -> process_videos -> initialize_clients
+-> process_single_video. Model bindings run three ways: no bound variable set (code defaults),
+every bound variable exported at its registry value, and each model variable overridden with
+another registered model.
 
 ``load_config`` must leave ``os.environ`` unchanged for every bound variable, set or unset.
 
 Static checks kept: the registry declares every P03 binding with a registered model of the
-expected provider, P03 modules name only registered model ids, and ``llm_responses._price``
-bills short- and long-context rates equal to the registry prices times its multipliers.
+expected provider, P03 modules name only registered model ids, every OpenAI model any P03
+binding names (value, model or code_default, and route models) is in the pricing manifest,
+the manifest prices only registered OpenAI models, and ``llm_responses._price`` bills short-
+and long-context rates equal to the registry prices times its multipliers.
 """
 import ast
 import importlib
@@ -33,9 +38,11 @@ import pytest
 import yaml
 
 import config as p03_config
+import drive_api_sink
 import job_workspace
 import llm_responses
 import main
+import processed_video_registry
 from scripts.jev_classify import classify as jev_classify
 from scripts.jev_classify import jev
 from scripts.jev_classify.taxonomy import TOPIC_IDS
@@ -191,6 +198,68 @@ def test_p03_modules_name_only_registry_models(reg):
 COMPONENTS = ("input", "cached_input", "cache_write", "output")
 SCALED_BY = {"input": "input_x", "cached_input": "input_x", "output": "output_x", "cache_write": None}
 TOKENS = {"cached_input": 1_000, "cache_write": 2_000, "output": 5_000}
+ROUTE_MODEL_KEYS = ("primary", "over_free_limit", "fallback", "legacy_cached")
+
+
+def p03_model_refs(registry):
+    """Every model id the P03 uses name, as {where: model id}.
+
+    A binding (a mapping with ``model`` or ``model_env``, or one stored under a ``model`` key)
+    contributes its value/model and its ``code_default``; a route (a mapping with ``primary``)
+    contributes every route model. ``none`` (disabled) is not a model.
+    """
+    refs = []
+
+    def add(where, model):
+        if model != "none":
+            refs.append((where, model))
+
+    def walk(node, where, under_model_key=False):
+        if type(node) is not dict:
+            return
+        if under_model_key or "model" in node or "model_env" in node:
+            for key in ("model", "value", "code_default"):
+                if type(node.get(key)) is str:
+                    add(f"{where}.{key}", node[key])
+        if "primary" in node:
+            for key in ROUTE_MODEL_KEYS:
+                values = node.get(key)
+                for model in values if type(values) is list else [values] if values is not None else []:
+                    add(f"{where}.{key}", model)
+        for key, child in node.items():
+            walk(child, f"{where}.{key}", key == "model")
+
+    for use in (TRANSCRIPT, CLASSIFY):
+        walk(registry["uses"][use], use)
+    return refs
+
+
+def _string_leaves(node, where=""):
+    if type(node) is dict:
+        for key, child in node.items():
+            yield from _string_leaves(child, f"{where}.{key}")
+    elif type(node) is list:
+        for index, child in enumerate(node):
+            yield from _string_leaves(child, f"{where}[{index}]")
+    elif type(node) is str:
+        yield where, node
+
+
+def test_every_p03_model_reference_is_classified_and_registered(registry):
+    refs = p03_model_refs(registry)
+    assert refs, "no P03 model references found"
+    unregistered = [f"{where}={model!r}" for where, model in refs if model not in registry["models"]]
+    assert not unregistered, f"P03 references unregistered models: {unregistered}"
+    classified = {where for where, _ in refs}
+    for use in (TRANSCRIPT, CLASSIFY):
+        stray = [f"{use}{where}={text!r}" for where, text in _string_leaves(registry["uses"][use])
+                 if (text in registry["models"] or MODEL_LITERAL.match(text))
+                 and re.sub(r"\[\d+\]$", "", f"{use}{where}") not in classified]
+        assert not stray, f"model ids outside a binding or route (not priced or checked): {stray}"
+
+
+def _same(actual, expected):
+    return type(actual) is type(expected) and actual == expected
 
 
 def _billed_rates(model, input_tokens, components):
@@ -212,20 +281,34 @@ def _billed_rates(model, input_tokens, components):
     return rates, version
 
 
-def test_p03_openai_models_are_billed_at_registry_rates(reg):
+def test_pricing_manifest_covers_every_p03_openai_model_at_registry_rates(registry):
+    models = registry["models"]
     manifest = json.loads(Path(llm_responses.PRICING_PATH).read_text(encoding="utf-8"))
-    boundary = manifest["long_context_boundary_tokens"]
-    for model in sorted({reg.direct, reg.main, reg.preprocess}):
-        entry = reg.models[model]
+    priced = manifest["models"]
+    boundary, version = manifest["long_context_boundary_tokens"], manifest["version"]
+    assert type(boundary) is int and boundary > sum(TOKENS.values()), f"boundary {boundary!r}"
+    assert type(version) is str and version, "manifest version"
+    required = {model for _, model in p03_model_refs(registry) if models[model]["provider"] == "openai"}
+    assert required, "no OpenAI model derived from the P03 bindings"
+    missing = sorted(required - set(priced))
+    assert not missing, f"P03 OpenAI models missing from the pricing manifest: {missing}"
+    for model in sorted(priced):
+        assert model in models, f"manifest prices {model!r}, which is not in the registry"
+        entry = models[model]
+        assert entry["provider"] == "openai", f"manifest prices non-OpenAI model {model}"
         price = entry["price"]
         assert set(price) <= set(COMPONENTS) and {"input", "cached_input", "output"} <= set(price), model
-        assert model in manifest["models"], f"{model} is missing from the pricing manifest"
-        assert manifest["models"][model]["short_context"] == price, f"{model} manifest rates differ"
+        short, long_rates = priced[model]["short_context"], priced[model]["long_context"]
+        assert set(short) == set(price), f"{model} manifest components differ from the registry"
+        assert set(long_rates) == set(price), f"{model} manifest long-context components differ"
+        unequal = {c: (short[c], price[c]) for c in price if not _same(short[c], price[c])}
+        assert not unequal, f"{model} manifest rates differ (manifest, registry): {unequal}"
         long = entry.get("long_context", {})
         assert set(long) <= {"input_x", "output_x"}, f"{model} has unchecked long-context keys"
+        assert all(type(f) is float for f in long.values()), f"{model} long-context factors {long!r}"
         for tokens, scale in ((boundary, {}), (boundary + 1, long)):
-            rates, version = _billed_rates(model, tokens, price)
-            assert version == manifest["version"]
+            rates, billed_version = _billed_rates(model, tokens, price)
+            assert billed_version == version
             for component, rate in price.items():
                 factor = scale.get(SCALED_BY[component], 1.0) if SCALED_BY[component] else 1.0
                 assert math.isclose(rates[component], rate * factor, rel_tol=1e-12), (
@@ -298,41 +381,91 @@ class Sink:
         return {"verified": True}
 
 
+class StubStateWriter:
+    """Holds output_df in memory (the real writer's CSV persistence is not under test)."""
+
+    def __init__(self, **kwargs):
+        self.output_df = kwargs["output_df"]
+
+    def apply(self, result):
+        pass
+
+    def get_output_df(self):
+        return self.output_df
+
+    def get_crawl_queue_df(self):
+        return None
+
+
+class StubClaims:
+    def __init__(self, *args):
+        pass
+
+    def recover_all_stale(self):
+        return []
+
+    def try_claim(self, *args, **kwargs):
+        return True
+
+    def release(self, *args):
+        pass
+
+
 @pytest.fixture
 def p03(monkeypatch, tmp_path, registry):
-    """Clean P03 environment; ``start(mode, env)`` loads config the way a run starts."""
+    """Clean P03 environment; ``export(env)`` sets the environment a run starts with."""
     for name in BOUND_ENV + ("OPENROUTER_API_KEY", "XAI_API_KEY", "DATA_ROOT", "PREPROCESS_BACKEND",
-                             "VIDEO_WORKERS", "JEV_BASE_URL", "JEV_ALLOWED_HOSTS", "P03_JEV_CLASSIFY"):
+                             "VIDEO_WORKERS", "JEV_BASE_URL", "JEV_ALLOWED_HOSTS", "P03_JEV_CLASSIFY",
+                             "P03_SHEET_IMPORT_ENABLED", "P03_MANUAL_MAX", "LAUNCHD_SCHEDULED",
+                             "CRON_SCHEDULED", "SYSTEMD_SCHEDULED"):
         monkeypatch.delenv(name, raising=False)
     for name in ("BASE_PATH", "WORK_PATH", "OUTPUT_MD_PATH", "HF_HOME"):
+        (tmp_path / name.lower()).mkdir()
         monkeypatch.setenv(name, str(tmp_path / name.lower()))
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("YOUTUBE_API_KEY", "yt-test")
     monkeypatch.setenv("TRANSCRIPT_CACHE_ENABLED", "false")
     monkeypatch.setenv("P03_DRIVE_BACKEND", "api")
+    monkeypatch.setenv("P03_DRIVE_SYNC_ENABLED", "0")
+    monkeypatch.setenv("P03_STATE_BACKUP", "0")
+    monkeypatch.setenv("P03_MANUAL_SINCE", "2026-10-01")
     monkeypatch.setenv("P03_REPO_COMMIT", "test-revision")
     monkeypatch.setattr(main, "OpenAI", FakeOpenAI)
     monkeypatch.setattr(FakeOpenAI, "requests", [], raising=False)
     monkeypatch.setattr(FakeOpenAI, "fail_models", set(), raising=False)
     monkeypatch.setattr(main.stt.tiktoken, "get_encoding", lambda name: FakeEncoding())
 
-    def start(mode, env=None):
-        for name, value in dict(env or {}, LLM_PIPELINE_MODE=mode).items():
+    def export(env=None):
+        for name, value in (env or {}).items():
             monkeypatch.setenv(name, value)
         importlib.reload(p03_config)  # config.py reads the environment at import
-        return main.load_config()
 
-    yield start
+    yield export
     monkeypatch.undo()
     importlib.reload(p03_config)
 
 
-def run_video(config, monkeypatch, tmp_path):
-    """Run one video through main.process_single_video with real clients over FakeOpenAI."""
-    openai_client, _xai, main_llm = main.initialize_clients(config)
-    sink, saved = Sink(), []
-    config["DRIVE_API_SINK"] = sink
+def run_cli(monkeypatch, tmp_path):
+    """Process one queued video the way P03 starts: ``main.main`` with real load_config,
+    process_videos, initialize_clients and process_single_video over FakeOpenAI."""
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setenv("DATA_ROOT", str(data))
+    (data / "input_df.csv").write_text(
+        f"date,url,category\n2026-10-01,https://www.youtube.com/watch?v={VIDEO_ID},manual\n", encoding="utf-8")
+    processed_video_registry.write_registry(pd.DataFrame(columns=processed_video_registry.REGISTRY_COLUMNS),
+                                            processed_video_registry.registry_path(data))
+    sink, saved, results, clients = Sink(), [], [], []
+    real_init, real_process = main.initialize_clients, main.process_single_video
     real_save = job_workspace.VideoJobWorkspace.save_generation_result
+
+    def init_spy(config):
+        clients.append(real_init(config))
+        return clients[-1]
+
+    def process_spy(**kwargs):
+        results.append(real_process(**kwargs))
+        return results[-1]
 
     def save_spy(self, **kwargs):
         saved.append(kwargs)
@@ -344,6 +477,20 @@ def run_video(config, monkeypatch, tmp_path):
         subs.write_text(f"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n{CAPTION}\n", encoding="utf-8")
         return (None, "title", VIDEO_ID, 0, "", "", str(subs), "auto", "en", "channel", "20240101")
 
+    def no_sheets():
+        raise RuntimeError("Sheets disabled in tests")
+
+    monkeypatch.setattr(main, "initialize_clients", init_spy)
+    monkeypatch.setattr(main, "process_single_video", process_spy)
+    monkeypatch.setattr(main, "SharedStateWriter", StubStateWriter)
+    monkeypatch.setattr(main, "ClaimManager", StubClaims)
+    monkeypatch.setattr(main, "_run_batch_cleanup", lambda *a, **k: None)
+    monkeypatch.setattr(main.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(main.processed_video_registry, "read_sheet_marked_ids", lambda: set())
+    monkeypatch.setattr(main.channel_crawl, "load_channel_df", lambda root: [])
+    monkeypatch.setattr(main.channel_crawl, "_api_request", lambda *a, **k: {})
+    monkeypatch.setattr(main.manual_video_input, "build_sheets_service", no_sheets)
+    monkeypatch.setattr(drive_api_sink, "DriveApiSink", lambda *a, **k: sink)
     monkeypatch.setattr(job_workspace.VideoJobWorkspace, "save_generation_result", save_spy)
     monkeypatch.setattr(main.stt, "extract_youtube_id", lambda url: VIDEO_ID)
     monkeypatch.setattr(main.stt, "clear_last_ytdlp_failure", lambda: None)
@@ -351,15 +498,11 @@ def run_video(config, monkeypatch, tmp_path):
     monkeypatch.setattr(main.stt, "subtitle_file_to_plain_text", lambda *a, **k: CAPTION)
     monkeypatch.setattr(main, "_find_exact_durable_full_transcript", lambda *a, **k: None)
     monkeypatch.setattr(main, "_read_durable_full_transcript", lambda *a, **k: (None, None))
-    dirs = [tmp_path / name for name in ("audio", "full", "smm", "md", "prompt_log", "hf")]
-    for path in dirs:
-        path.mkdir(exist_ok=True)
-    result = main.process_single_video(
-        f"https://www.youtube.com/watch?v={VIDEO_ID}", config, openai_client, main_llm, pd.DataFrame(),
-        config["BASE_PATH"], *map(str, dirs))
-    usage_log = Path(config["DATA_ROOT"]) / "logs" / "llm_usage.jsonl"
+    main.main(["--video-id", VIDEO_ID, "--max-videos", "1"])
+    assert len(results) == 1 and len(clients) == 1, "the CLI did not process exactly one video"
+    usage_log = data / "logs" / "llm_usage.jsonl"
     usage = [json.loads(line) for line in usage_log.read_text().splitlines()] if usage_log.exists() else []
-    return types.SimpleNamespace(result=result, main_llm=main_llm, uploads=sink.uploads, saved=saved,
+    return types.SimpleNamespace(result=results[0], main_llm=clients[0][2], uploads=sink.uploads, saved=saved,
                                  usage=usage, requests=list(FakeOpenAI.requests))
 
 
@@ -368,74 +511,103 @@ def chat_cost_records(caplog):
 
 
 def registry_cost(reg, model, **tokens):
+    """Cost at registry rates; components the registry does not price are not billed."""
     price = reg.models[model]["price"]
-    return sum(price[component] * count for component, count in tokens.items()) / 1_000_000
+    return sum(price[component] * count for component, count in tokens.items() if component in price) / 1_000_000
 
 
-SCENARIOS = ("code defaults", "registry env")
+SCENARIOS = ("code defaults", "registry env", "override")
 
 
-def scenario_env(registry, scenario):
-    return registry_env(registry) if scenario == "registry env" else {}
+def scenario(registry, reg, name, mode):
+    """(env to export, models expected {direct, main, preprocess}) for one scenario and pipeline mode.
+
+    code defaults: nothing bound is set, except the mode when it differs from the registry's
+    code_default. registry env: every bound value exported, mode overridden only when the registry
+    value differs. override: each model variable set to another registered OpenAI model.
+    """
+    mode_setting = registry["uses"][TRANSCRIPT]["pipeline_mode"]
+    expected = {"direct": reg.direct, "main": reg.main, "preprocess": reg.preprocess}
+    if name == "code defaults":
+        env, default_mode = {}, mode_setting["code_default"]
+    elif name == "registry env":
+        env, default_mode = registry_env(registry), mode_setting["value"]
+    else:
+        expected = {"direct": reg.main, "main": reg.preprocess, "preprocess": reg.main}
+        env, default_mode = {"DIRECT_LLM_MODEL": expected["direct"], "MAIN_LLM_MODEL": expected["main"],
+                             "PREPROCESS_LLM_MODEL": expected["preprocess"]}, None
+    if mode != default_mode:
+        env = dict(env, LLM_PIPELINE_MODE=mode)
+    return env, types.SimpleNamespace(**expected)
+
+
+def test_override_scenario_uses_distinct_registered_openai_models(reg):
+    overrides = (reg.main, reg.preprocess, reg.main)
+    assert overrides != (reg.direct, reg.main, reg.preprocess) and reg.main != reg.preprocess
+    assert all(reg.models[model]["provider"] == "openai" for model in overrides)
+    assert reg.direct not in (reg.main, reg.preprocess), "override scenario needs a non-default direct model"
 
 
 # --- direct (Responses) --------------------------------------------------------------------
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-def test_direct_request_and_records_use_registry_model(p03, registry, reg, scenario, monkeypatch, tmp_path):
-    config = p03("direct_luna", scenario_env(registry, scenario))
-    run = run_video(config, monkeypatch, tmp_path)
+@pytest.mark.parametrize("name", SCENARIOS)
+def test_direct_request_and_records_use_registry_model(p03, registry, reg, name, monkeypatch, tmp_path):
+    env, want = scenario(registry, reg, name, "direct_luna")
+    p03(env)
+    run = run_cli(monkeypatch, tmp_path)
     assert run.result.status == "success", run.result.error_message
-    assert run.requests == [("responses", reg.direct)], "request sent"
+    assert run.requests == [("responses", want.direct)], "request sent"
     [usage] = run.usage
-    assert usage["model_requested"] == reg.direct, "usage record"
-    expected = registry_cost(reg, reg.direct, input=900, cached_input=200, cache_write=100, output=300)
-    assert math.isclose(usage["est_cost_usd"], expected, rel_tol=1e-12), "cost record"
+    assert usage["model_requested"] == want.direct, "usage record"
+    expected = registry_cost(reg, want.direct, input=900, cached_input=200, cache_write=100, output=300)
+    assert expected > 0 and math.isclose(usage["est_cost_usd"], expected, rel_tol=1e-12), "cost record"
     [upload] = run.uploads
-    assert upload["metadata"]["model"] == reg.direct, "Drive metadata"
-    assert run.result.metadata_updates["model"] == reg.direct, "result metadata (ledger model)"
-    assert upload["metadata"]["provider"] == reg.models[reg.direct]["provider"], "Drive metadata provider"
+    assert upload["metadata"]["model"] == want.direct, "Drive metadata"
+    assert run.result.metadata_updates["model"] == want.direct, "result metadata (ledger model)"
+    assert upload["metadata"]["provider"] == reg.models[want.direct]["provider"], "Drive metadata provider"
     [saved] = run.saved
-    assert saved["model"] == saved["generated_model"] == reg.direct, "generation cache identity"
+    assert saved["model"] == saved["generated_model"] == want.direct, "generation cache identity"
 
 
 # --- legacy two-stage: preprocess, main, fallback -----------------------------------------
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-def test_legacy_preprocess_request_uses_registry_model(p03, registry, reg, scenario, monkeypatch, tmp_path):
-    config = p03("legacy_two_stage", scenario_env(registry, scenario))
-    run = run_video(config, monkeypatch, tmp_path)
+@pytest.mark.parametrize("name", SCENARIOS)
+def test_legacy_preprocess_request_uses_registry_model(p03, registry, reg, name, monkeypatch, tmp_path):
+    env, want = scenario(registry, reg, name, "legacy_two_stage")
+    p03(env)
+    run = run_cli(monkeypatch, tmp_path)
     assert run.result.status == "success", run.result.error_message
-    assert run.requests[0] == ("chat", reg.preprocess), "preprocess request sent"
-    assert [model for _, model in run.requests].count(reg.preprocess) == 1
+    assert run.requests[0] == ("chat", want.preprocess), "preprocess request sent"
+    assert [model for _, model in run.requests].count(want.preprocess) == 1
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-def test_legacy_main_request_and_records_use_registry_model(p03, registry, reg, scenario, monkeypatch,
+@pytest.mark.parametrize("name", SCENARIOS)
+def test_legacy_main_request_and_records_use_registry_model(p03, registry, reg, name, monkeypatch,
                                                             tmp_path, caplog):
     caplog.set_level(logging.INFO)
-    config = p03("legacy_two_stage", scenario_env(registry, scenario))
-    run = run_video(config, monkeypatch, tmp_path)
+    env, want = scenario(registry, reg, name, "legacy_two_stage")
+    p03(env)
+    run = run_cli(monkeypatch, tmp_path)
     assert run.result.status == "success", run.result.error_message
-    assert run.requests == [("chat", reg.preprocess), ("chat", reg.main)], "requests sent"
+    assert run.requests == [("chat", want.preprocess), ("chat", want.main)], "requests sent"
     assert not run.main_llm.has_fallback, "registry fallback is none"
     [record] = chat_cost_records(caplog)
     model, prompt_tokens, completion_tokens, _total, cost = record.args[:5]
-    assert model == reg.main, "cost record model"
-    assert math.isclose(cost, registry_cost(reg, reg.main, input=prompt_tokens, output=completion_tokens),
-                        rel_tol=1e-12), "cost record"
+    assert model == want.main, "cost record model"
+    expected = registry_cost(reg, want.main, input=prompt_tokens, output=completion_tokens)
+    assert expected > 0 and math.isclose(cost, expected, rel_tol=1e-12), "cost record"
     [upload] = run.uploads
-    assert upload["metadata"]["model"] == reg.main, "Drive metadata"
-    assert run.result.metadata_updates["model"] == reg.main, "result metadata (ledger model)"
+    assert upload["metadata"]["model"] == want.main, "Drive metadata"
+    assert run.result.metadata_updates["model"] == want.main, "result metadata (ledger model)"
     assert upload["metadata"]["provider"] == reg.main_provider, "Drive metadata provider"
     [saved] = run.saved
-    assert saved["model"] == saved["generated_model"] == reg.main, "generation cache identity"
+    assert saved["model"] == saved["generated_model"] == want.main, "generation cache identity"
 
 
 def test_legacy_failure_sends_no_fallback_request_while_registry_disables_it(p03, reg, monkeypatch, tmp_path):
-    config = p03("legacy_two_stage")
+    p03()
     FakeOpenAI.fail_models.add(reg.main)
-    run = run_video(config, monkeypatch, tmp_path)
+    run = run_cli(monkeypatch, tmp_path)
     assert run.result.status == "api_error"
     assert run.requests == [("chat", reg.preprocess), ("chat", reg.main)], "requests sent"
     assert run.uploads == [] and run.saved == []
@@ -443,13 +615,18 @@ def test_legacy_failure_sends_no_fallback_request_while_registry_disables_it(p03
 
 def test_legacy_fallback_sends_and_records_the_bound_fallback_model(p03, reg, monkeypatch, tmp_path, caplog):
     caplog.set_level(logging.INFO)
-    fallback = reg.direct  # any registry model other than the primary
-    config = p03("legacy_two_stage", {"MAIN_LLM_FALLBACK_PROVIDER": "openai", "MAIN_LLM_FALLBACK_MODEL": fallback})
+    fallback = reg.preprocess  # a registered OpenAI model other than the primary
+    assert fallback != reg.main and reg.models[fallback]["provider"] == "openai"
+    p03({"MAIN_LLM_FALLBACK_PROVIDER": "openai", "MAIN_LLM_FALLBACK_MODEL": fallback})
     FakeOpenAI.fail_models.add(reg.main)
-    run = run_video(config, monkeypatch, tmp_path)
+    run = run_cli(monkeypatch, tmp_path)
     assert run.result.status == "success", run.result.error_message
     assert run.requests == [("chat", reg.preprocess), ("chat", reg.main), ("chat", fallback)], "requests sent"
-    assert [record.args[0] for record in chat_cost_records(caplog)] == [fallback], "cost record model"
+    [record] = chat_cost_records(caplog)
+    model, prompt_tokens, completion_tokens, _total, cost = record.args[:5]
+    assert model == fallback, "cost record model"
+    expected = registry_cost(reg, fallback, input=prompt_tokens, output=completion_tokens)
+    assert expected > 0 and math.isclose(cost, expected, rel_tol=1e-12), "cost record"
     [upload] = run.uploads
     assert upload["metadata"]["model"] == fallback, "Drive metadata"
     assert run.result.metadata_updates["model"] == fallback, "result metadata (ledger model)"
