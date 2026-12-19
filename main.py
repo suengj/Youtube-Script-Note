@@ -37,6 +37,7 @@ from config import (
     log_macos_deadlock_path_warnings,
     resolve_data_root,
 )
+from models_registry import p03_settings
 
 apply_work_path_scratch_env()
 
@@ -566,6 +567,7 @@ def load_config() -> dict:
     """Load configuration from .env (secrets/paths) and config.py (threshold, rate limiting, channel crawl)."""
     linux_run_root = str(Path.home() / "p03-run")
     default_base = linux_run_root if sys.platform.startswith("linux") else LOCAL_BASE_PATH_DEFAULT
+    llm = p03_settings()  # environment > models.yaml > code default; raises before any client or write
     config = {
         'BASE_PATH': os.getenv('BASE_PATH', default_base),
         'WORK_PATH': os.getenv('WORK_PATH', '').strip() or (linux_run_root if sys.platform.startswith("linux") else None),
@@ -575,17 +577,17 @@ def load_config() -> dict:
         'OPENAI_API_KEY': os.getenv('OPENAI_API_KEY'),
         'XAI_API_KEY': os.getenv('XAI_API_KEY'),
         'OPENROUTER_API_KEY': os.getenv('OPENROUTER_API_KEY', '').strip(),
-        'MAIN_LLM_PROVIDER': os.getenv('MAIN_LLM_PROVIDER', 'openai').strip().lower(),
-        'MAIN_LLM_MODEL': os.getenv('MAIN_LLM_MODEL', 'gpt-5-mini-2025-08-07').strip(),
-        'DIRECT_LLM_MODEL': os.getenv('DIRECT_LLM_MODEL', 'gpt-6-luna').strip(),
-        'LLM_PIPELINE_MODE': os.getenv('LLM_PIPELINE_MODE', 'legacy_two_stage').strip().lower(),
-        'DIRECT_LLM_REASONING_EFFORT': os.getenv('DIRECT_LLM_REASONING_EFFORT', 'medium').strip().lower(),
-        'DIRECT_MAX_INPUT_TOKENS': int(os.getenv('DIRECT_MAX_INPUT_TOKENS', '200000')),
-        'DIRECT_MAX_OUTPUT_TOKENS': int(os.getenv('DIRECT_MAX_OUTPUT_TOKENS', '32000')),
-        'MAIN_LLM_FALLBACK_PROVIDER': os.getenv('MAIN_LLM_FALLBACK_PROVIDER', '').strip().lower(),
-        'MAIN_LLM_FALLBACK_MODEL': os.getenv('MAIN_LLM_FALLBACK_MODEL', '').strip(),
-        'MAIN_LLM_OUTPUT_SUFFIX': os.getenv('MAIN_LLM_OUTPUT_SUFFIX', '5-mini').strip(),  # 5-mini=gpt-5-mini, dS4f=deepseek
-        'PREPROCESS_LLM_MODEL': os.getenv('PREPROCESS_LLM_MODEL', 'gpt-5-nano-2025-08-07').strip(),
+        'MAIN_LLM_PROVIDER': llm.get('MAIN_LLM_PROVIDER', 'openai').strip().lower(),
+        'MAIN_LLM_MODEL': llm.get('MAIN_LLM_MODEL', 'gpt-5-mini-2025-08-07').strip(),
+        'DIRECT_LLM_MODEL': llm.get('DIRECT_LLM_MODEL', 'gpt-6-luna').strip(),
+        'LLM_PIPELINE_MODE': llm.get('LLM_PIPELINE_MODE', 'legacy_two_stage').strip().lower(),
+        'DIRECT_LLM_REASONING_EFFORT': llm.get('DIRECT_LLM_REASONING_EFFORT', 'medium').strip().lower(),
+        'DIRECT_MAX_INPUT_TOKENS': int(llm.get('DIRECT_MAX_INPUT_TOKENS', '200000')),
+        'DIRECT_MAX_OUTPUT_TOKENS': int(llm.get('DIRECT_MAX_OUTPUT_TOKENS', '32000')),
+        'MAIN_LLM_FALLBACK_PROVIDER': llm.get('MAIN_LLM_FALLBACK_PROVIDER', '').strip().lower(),
+        'MAIN_LLM_FALLBACK_MODEL': llm.get('MAIN_LLM_FALLBACK_MODEL', '').strip(),
+        'MAIN_LLM_OUTPUT_SUFFIX': llm.get('MAIN_LLM_OUTPUT_SUFFIX', '5-mini').strip(),  # 5-mini=gpt-5-mini, dS4f=deepseek
+        'PREPROCESS_LLM_MODEL': llm.get('PREPROCESS_LLM_MODEL', 'gpt-5-nano-2025-08-07').strip(),
         'PROXY_ADDRESS': os.getenv('PROXY_ADDRESS', ''),
         'YOUTUBE_COOKIES_FILE': os.getenv('YOUTUBE_COOKIES_FILE', ''),
         'YOUTUBE_API_KEY': os.getenv('YOUTUBE_API_KEY', ''),

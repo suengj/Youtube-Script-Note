@@ -9,9 +9,10 @@ legacy preprocess, JEV, and the Decider-first route with its over-limit JEV fall
 asserts the model in the request actually sent, and in the cost and identity records the code
 writes, equals the registry value. Transcript runs start at the CLI (``main.main``), so the
 config travels the real hand-off: load_config -> main -> process_videos -> initialize_clients
--> process_single_video. Model bindings run three ways: no bound variable set (code defaults),
-every bound variable exported at its registry value, and each model variable overridden with
-another registered model.
+-> process_single_video. Model bindings run four ways: no registry and no bound variable set
+(code defaults, the legacy resolution), the registry loaded at runtime with no bound variable set
+(registry defaults), every bound variable exported at its registry value, and each model variable
+overridden with another registered model.
 
 ``load_config`` must leave ``os.environ`` unchanged for every bound variable, set or unset.
 
@@ -42,6 +43,7 @@ import drive_api_sink
 import job_workspace
 import llm_responses
 import main
+import models_registry
 import processed_video_registry
 from scripts.jev_classify import classify as jev_classify
 from scripts.jev_classify import jev
@@ -437,7 +439,11 @@ def p03(monkeypatch, tmp_path, registry):
 
     def export(env=None):
         for name, value in (env or {}).items():
-            monkeypatch.setenv(name, value)
+            if value is None:  # MODELS_REGISTRY_PATH: None = no registry (legacy resolution)
+                monkeypatch.delenv(name, raising=False)
+                monkeypatch.setattr(models_registry, "DEFAULT_PATH", str(tmp_path / "no-registry.yaml"))
+            else:
+                monkeypatch.setenv(name, value)
         importlib.reload(p03_config)  # config.py reads the environment at import
 
     yield export
@@ -516,20 +522,24 @@ def registry_cost(reg, model, **tokens):
     return sum(price[component] * count for component, count in tokens.items() if component in price) / 1_000_000
 
 
-SCENARIOS = ("code defaults", "registry env", "override")
+SCENARIOS = ("code defaults", "registry defaults", "registry env", "override")
 
 
 def scenario(registry, reg, name, mode):
     """(env to export, models expected {direct, main, preprocess}) for one scenario and pipeline mode.
 
-    code defaults: nothing bound is set, except the mode when it differs from the registry's
-    code_default. registry env: every bound value exported, mode overridden only when the registry
-    value differs. override: each model variable set to another registered OpenAI model.
+    code defaults: no registry and nothing bound is set (legacy resolution), except the mode when it
+    differs from the registry's code_default: the code defaults must equal the registry values.
+    registry defaults: the registry is loaded at runtime and nothing bound is set. registry env:
+    every bound value exported, mode overridden only when the registry value differs. override:
+    each model variable set to another registered OpenAI model.
     """
     mode_setting = registry["uses"][TRANSCRIPT]["pipeline_mode"]
     expected = {"direct": reg.direct, "main": reg.main, "preprocess": reg.preprocess}
     if name == "code defaults":
-        env, default_mode = {}, mode_setting["code_default"]
+        env, default_mode = {"MODELS_REGISTRY_PATH": None}, mode_setting["code_default"]
+    elif name == "registry defaults":
+        env, default_mode = {}, mode_setting["value"]
     elif name == "registry env":
         env, default_mode = registry_env(registry), mode_setting["value"]
     else:
@@ -605,7 +615,7 @@ def test_legacy_main_request_and_records_use_registry_model(p03, registry, reg, 
 
 
 def test_legacy_failure_sends_no_fallback_request_while_registry_disables_it(p03, reg, monkeypatch, tmp_path):
-    p03()
+    p03({"LLM_PIPELINE_MODE": "legacy_two_stage"})
     FakeOpenAI.fail_models.add(reg.main)
     run = run_cli(monkeypatch, tmp_path)
     assert run.result.status == "api_error"
@@ -617,7 +627,8 @@ def test_legacy_fallback_sends_and_records_the_bound_fallback_model(p03, reg, mo
     caplog.set_level(logging.INFO)
     fallback = reg.preprocess  # a registered OpenAI model other than the primary
     assert fallback != reg.main and reg.models[fallback]["provider"] == "openai"
-    p03({"MAIN_LLM_FALLBACK_PROVIDER": "openai", "MAIN_LLM_FALLBACK_MODEL": fallback})
+    p03({"LLM_PIPELINE_MODE": "legacy_two_stage", "MAIN_LLM_FALLBACK_PROVIDER": "openai",
+         "MAIN_LLM_FALLBACK_MODEL": fallback})
     FakeOpenAI.fail_models.add(reg.main)
     run = run_cli(monkeypatch, tmp_path)
     assert run.result.status == "success", run.result.error_message
