@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """
 앱 설정 (비밀키·경로 제외). .env는 API 키·경로만, 여기는 Rate Limiting·오디오 임계값·압축·채널 크롤 등.
-main.py, zip_process.py에서 import하여 사용.
 """
 
 from __future__ import annotations
@@ -112,19 +111,6 @@ PREPROCESS_BACKEND = "cloud_api"  # cloud_api | on_device (stub)
 #   crontab -e  # 편집
 #   0 */3 * * * cd $PROJECT_ROOT && python main.py >> logs/cron.log 2>&1
 # 상세: docs/SCHEDULING.md 참고
-
-
-# ---- M4A archive compression (zip_process.py). Set COMPRESSION_AUDIO_PATH in .env.
-COMPRESSION_AUDIO_PATH = (os.getenv("COMPRESSION_AUDIO_PATH") or "").strip()
-COMPRESSION_MODE = "unzip"
-COMPRESSION_METHOD = "zstd"
-ZSTD_LEVEL = 19
-COMPRESSION_STATE_FILE = "compression_state.json"
-COMPRESSION_RECURSIVE = False
-# MB 단위. 이 값 미만 M4A는 압축 생략 (작은 파일은 zstd 후 오히려 커질 수 있음). 0이면 제한 없음.
-COMPRESSION_MIN_SIZE_MB = 100
-# unzip 후 복원 성공 시 .m4a.zst(또는 .7z) 및 .meta.json 삭제 여부
-COMPRESSION_DELETE_AFTER_UNZIP = True
 
 
 def resolve_data_root(
@@ -265,18 +251,4 @@ def get_config_dict():
         "VIDEO_WORKERS": VIDEO_WORKERS,
         "DEVICE_COMPUTE_CONCURRENCY": DEVICE_COMPUTE_CONCURRENCY,
         "PREPROCESS_BACKEND": PREPROCESS_BACKEND,
-    }
-
-
-def get_compression_config_dict():
-    """zip_process.py용: COMPRESSION_* 만 담은 dict."""
-    return {
-        "COMPRESSION_AUDIO_PATH": COMPRESSION_AUDIO_PATH,
-        "COMPRESSION_MODE": COMPRESSION_MODE,
-        "COMPRESSION_METHOD": COMPRESSION_METHOD,
-        "ZSTD_LEVEL": ZSTD_LEVEL,
-        "COMPRESSION_STATE_FILE": COMPRESSION_STATE_FILE,
-        "COMPRESSION_RECURSIVE": COMPRESSION_RECURSIVE,
-        "COMPRESSION_MIN_SIZE_MB": COMPRESSION_MIN_SIZE_MB,
-        "COMPRESSION_DELETE_AFTER_UNZIP": COMPRESSION_DELETE_AFTER_UNZIP,
     }

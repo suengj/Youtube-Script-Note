@@ -18,6 +18,3 @@ pytest>=7.0.0
 
 # Optional: channel crawl / HTTP
 requests>=2.28.0
-
-# Optional: M4A archive compression (zip_process.py)
-zstandard>=0.21.0
