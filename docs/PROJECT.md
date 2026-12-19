@@ -38,9 +38,8 @@ p03_speech2text/
 ├── stt_function_v3.py      # 핵심 기능 함수 모듈
 ├── md_relocate.py          # 레거시 flat .md를 날짜 폴더로 일회성 이동 (plist 해제됨)
 ├── vid_to_title_rename.py  # VID-only 파일명 → YouTube 제목+VID 일괄 변경 (Whisper 형식 +vid- 는 스킵)
-├── zip_process.py          # M4A 무손실 아카이브 압축/복원 (config 기반)
 ├── .env                    # 환경변수 설정 파일 (API 키, 경로)
-├── config.py             # 설정 파일 (오디오 크기·Rate Limiting·M4A 압축 등)
+├── config.py             # 설정 파일 (오디오 크기·Rate Limiting 등)
 ├── PROJECT.md             # 프로젝트 문서 (현재 파일)
 ├── (DATA_ROOT/)           # WORK_PATH/data 또는 BASE_PATH — input_df, output_df_new, channel_df, crawl queue, video_metadata_*.jsonl
 ├── input_df.csv           # 입력 URL 리스트 (실제 위치는 DATA_ROOT)
@@ -291,7 +290,7 @@ python main.py
 
 ### 3. config.py
 
-프로젝트 루트에 있는 설정 파일로, **오디오 크기 임계값**, **Rate Limiting**, **채널 크롤**(CHANNEL_CRAWL, CHANNEL_BACKFILL, CHANNEL_START_DATE, CHANNEL_END_DATE), **M4A 압축**(zip_process.py용 COMPRESSION_*) 등을 담습니다. API 키와 경로는 `.env`에만 두고, 이 파일에는 민감하지 않은 앱 설정만 둡니다.
+프로젝트 루트에 있는 설정 파일로, **오디오 크기 임계값**, **Rate Limiting**, **채널 크롤**(CHANNEL_CRAWL, CHANNEL_BACKFILL, CHANNEL_START_DATE, CHANNEL_END_DATE) 등을 담습니다. API 키와 경로는 `.env`에만 두고, 이 파일에는 민감하지 않은 앱 설정만 둡니다.
 
 **위치:** `main.py`와 같은 디렉터리의 `config.py` (실행 경로와 무관하게 동일 디렉터리 기준).
 
@@ -321,7 +320,7 @@ EXTENDED_WAIT_INTERVAL = 20
 EXTENDED_WAIT_DURATION = 300
 MAX_CONSECUTIVE_FAILURES = 10
 FAILURE_WAIT_MULTIPLIER = 6
-# CHANNEL_CRAWL, COMPRESSION_* 등은 config.py 전체 참조
+# CHANNEL_CRAWL 등은 config.py 전체 참조
 ```
 
 - `config.py` 로드 실패 시 main.py는 위와 같은 기본값을 사용합니다.
