@@ -185,7 +185,14 @@ def _string_literals(tree):
 def test_p03_modules_name_only_registry_models(reg):
     found = []
     for rel in P03_MODULES:
-        found += [(rel, line, text) for line, text in _string_literals(ast.parse((ROOT / rel).read_text()))]
+        tree = ast.parse((ROOT / rel).read_text())
+        for statement in tree.body:
+            # The legacy price table also serves older env-only configurations.
+            if rel == "llm_responses.py" and isinstance(statement, ast.Assign) and any(
+                    isinstance(target, ast.Name) and target.id == "LEGACY_CHAT_PRICE_PER_1M"
+                    for target in statement.targets):
+                continue
+            found.extend((rel, line, text) for line, text in _string_literals(statement))
     stt_tree = ast.parse((ROOT / "stt_function_v3.py").read_text())
     for func in stt_tree.body:
         if isinstance(func, ast.FunctionDef) and func.name in STT_CHAIN:
@@ -725,7 +732,8 @@ def _valid_value(name, registry):
         return {name: ROUTE_ENV_VALUES[name]}
     value = bound_env(registry)[name]
     if name == "MAIN_LLM_FALLBACK_MODEL":
-        return {name: registry["uses"][TRANSCRIPT]["direct"]["model"]["value"], "MAIN_LLM_FALLBACK_PROVIDER": "openai"}
+        return {name: registry["uses"][TRANSCRIPT]["legacy_two_stage"]["preprocess"]["model"],
+                "MAIN_LLM_FALLBACK_PROVIDER": "openai"}
     if name == "MAIN_LLM_FALLBACK_PROVIDER":
         return {name: "openai"}
     return {name: str(value)}

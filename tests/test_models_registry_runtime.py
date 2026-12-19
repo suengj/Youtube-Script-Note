@@ -1,7 +1,7 @@
 """SUE-2751 Y3: P03 resolves its model settings environment > models.yaml > code default at runtime.
 
-Every test goes through the real entry points (config.py at import, ``main.load_config``,
-``main.main`` and the benchmark CLI) with a copy of the ai-workflow-registry ``models.yaml``
+Tests exercise the real entry points (config.py at import, ``main.load_config``,
+``main.main``, the benchmark CLIs and the retry CLI) with a copy of the ai-workflow-registry ``models.yaml``
 (``MODELS_REGISTRY_PATH`` or ``~/work/ai-workflow-registry/models.yaml``) edited per case.
 
 - R305: the registry must bind each setting to its approved variable; P03 reads no other variable,
@@ -14,14 +14,18 @@ Every test goes through the real entry points (config.py at import, ``main.load_
 - Without a registry, resolution is unchanged: the variable if set, else the code default.
 """
 import importlib
+import json
 import logging
 import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 import config as p03_config
+import llm_responses
 import main
 import models_registry
 from models_registry import BINDINGS, RegistryError, p03_settings
@@ -176,7 +180,7 @@ REGISTRY_CASES = {
     "max_output bool": (_set("direct", "max_output", "value", True), {}),
     "direct model unregistered": (_set("direct", "model", "value", BAD), {"DIRECT_LLM_MODEL": "gpt-6-luna"}),
     "direct model anthropic": (_set("direct", "model", "value", "claude-haiku-5-5"), {"DIRECT_LLM_MODEL": "gpt-6-luna"}),
-    "direct model other owner": (_set("direct", "model", "value", "gpt-5-mini"), {}),
+    "direct model other owner": (lambda data: data["models"]["gpt-6-luna"].__setitem__("owner", "projects"), {}),
     "main model legacy status": (lambda data: data["models"]["gpt-5-mini-2025-08-07"].__setitem__("status", "legacy"),
                                  {"MAIN_LLM_MODEL": "gpt-6-luna"}),
     "main provider unsupported": (_set("legacy_two_stage", "main", "provider", "xai"), {"MAIN_LLM_PROVIDER": "openai"}),
@@ -207,6 +211,11 @@ def _direct_only(data):
     node(data, "pipeline_mode").update(allowed=["direct_luna"], code_default="direct_luna")
 
 
+def _owned_override(data):
+    node(data, "direct", "model")["value"] = "gpt-5-mini-2025-08-07"
+    data["models"]["gpt-6-luna"]["owner"] = "projects"
+
+
 OVERRIDE_CASES = {
     # case: (variable the error names, environment)
     "mode typo": ("LLM_PIPELINE_MODE", {"LLM_PIPELINE_MODE": BAD}),
@@ -214,10 +223,11 @@ OVERRIDE_CASES = {
     "direct unregistered": ("DIRECT_LLM_MODEL", {"DIRECT_LLM_MODEL": BAD}),
     "direct anthropic": ("DIRECT_LLM_MODEL", {"DIRECT_LLM_MODEL": "claude-haiku-5-5"}),
     "direct legacy status": ("DIRECT_LLM_MODEL", {"DIRECT_LLM_MODEL": "gpt-6.2-sol"}),
-    "direct other owner": ("DIRECT_LLM_MODEL", {"DIRECT_LLM_MODEL": "gpt-5-mini"}),
+    "direct other owner": ("DIRECT_LLM_MODEL", {"DIRECT_LLM_MODEL": "gpt-6-luna"}),
     "effort typo": ("DIRECT_LLM_REASONING_EFFORT", {"DIRECT_LLM_REASONING_EFFORT": BAD}),
     "max_input not a number": ("DIRECT_MAX_INPUT_TOKENS", {"DIRECT_MAX_INPUT_TOKENS": BAD}),
     "max_output zero": ("DIRECT_MAX_OUTPUT_TOKENS", {"DIRECT_MAX_OUTPUT_TOKENS": "0"}),
+    "invalid output suffix": ("MAIN_LLM_OUTPUT_SUFFIX", {"MAIN_LLM_OUTPUT_SUFFIX": f"{BAD}_suffix"}),
     "main unregistered": ("MAIN_LLM_MODEL", {"MAIN_LLM_MODEL": BAD}),
     "main provider typo": ("MAIN_LLM_PROVIDER", {"MAIN_LLM_PROVIDER": BAD}),
     "main provider not the model's": ("MAIN_LLM_PROVIDER", {"MAIN_LLM_PROVIDER": "openrouter",
@@ -236,7 +246,8 @@ OVERRIDE_CASES = {
 def test_invalid_override_is_refused_before_any_client_or_write(p03, caplog, case):
     name, env = OVERRIDE_CASES[case]
     edits = {"mode outside registry allowed": _direct_only,
-             "direct legacy status": lambda data: data["models"]["gpt-6.2-sol"].__setitem__("status", "legacy")}
+             "direct legacy status": lambda data: data["models"]["gpt-6.2-sol"].__setitem__("status", "legacy"),
+             "direct other owner": _owned_override}
     p03.registry(edits.get(case))
     p03.env(**env)
     assert_refused(p03, caplog, name)
@@ -244,40 +255,109 @@ def test_invalid_override_is_refused_before_any_client_or_write(p03, caplog, cas
 
 def test_valid_overrides_win_over_the_registry(p03):
     p03.registry()
-    p03.env(LLM_PIPELINE_MODE=" Legacy_Two_Stage ", DIRECT_LLM_MODEL=" gpt-6.2-sol ", DIRECT_LLM_REASONING_EFFORT="HIGH",
-            DIRECT_MAX_INPUT_TOKENS=" 1000 ", DIRECT_MAX_OUTPUT_TOKENS="2000", MAIN_LLM_MODEL="gpt-6-luna",
+    p03.env(LLM_PIPELINE_MODE=" Legacy_Two_Stage ", DIRECT_LLM_MODEL=" gpt-5-nano-2025-08-07 ",
+            DIRECT_LLM_REASONING_EFFORT="HIGH", DIRECT_MAX_INPUT_TOKENS=" 1000 ", DIRECT_MAX_OUTPUT_TOKENS="2000",
+            MAIN_LLM_MODEL="gpt-5-nano-2025-08-07",
             PREPROCESS_LLM_MODEL="gpt-5-mini-2025-08-07", MAIN_LLM_FALLBACK_PROVIDER="OpenAI",
             MAIN_LLM_FALLBACK_MODEL="gpt-5-nano-2025-08-07", MAIN_LLM_OUTPUT_SUFFIX="sol")
     config = p03.load()
     assert {key: config[key] for key in LLM_KEYS} == {
-        "MAIN_LLM_PROVIDER": "openai", "MAIN_LLM_MODEL": "gpt-6-luna", "DIRECT_LLM_MODEL": "gpt-6.2-sol",
+        "MAIN_LLM_PROVIDER": "openai", "MAIN_LLM_MODEL": "gpt-5-nano-2025-08-07",
+        "DIRECT_LLM_MODEL": "gpt-5-nano-2025-08-07",
         "LLM_PIPELINE_MODE": "legacy_two_stage", "DIRECT_LLM_REASONING_EFFORT": "high",
         "DIRECT_MAX_INPUT_TOKENS": 1000, "DIRECT_MAX_OUTPUT_TOKENS": 2000, "MAIN_LLM_FALLBACK_PROVIDER": "openai",
         "MAIN_LLM_FALLBACK_MODEL": "gpt-5-nano-2025-08-07", "MAIN_LLM_OUTPUT_SUFFIX": "sol",
         "PREPROCESS_LLM_MODEL": "gpt-5-mini-2025-08-07"}
 
 
+@pytest.mark.parametrize("path, field, variable, unpriced, priced, estimator", [
+    (("direct", "model"), "value", "DIRECT_LLM_MODEL", "gpt-6.2-sol", "gpt-6-luna", "Responses"),
+    (("direct", "model"), "code_default", "DIRECT_LLM_MODEL", "gpt-6.2-sol", "gpt-6-luna", "Responses"),
+    (("legacy_two_stage", "main"), "model", "MAIN_LLM_MODEL", "gpt-6-luna", "gpt-5-mini-2025-08-07", "legacy chat"),
+    (("legacy_two_stage", "preprocess"), "model", "PREPROCESS_LLM_MODEL", "gpt-6-luna",
+     "gpt-5-nano-2025-08-07", "legacy chat"),
+])
+def test_unpriceable_registry_model_is_refused_even_when_overridden(
+        p03, caplog, path, field, variable, unpriced, priced, estimator):
+    p03.registry(_set(*path, field, unpriced))
+    p03.env(**{variable: priced})
+    message = assert_refused(p03, caplog, ".".join((*path, field)), estimator)
+    assert unpriced not in message
+
+
+@pytest.mark.parametrize("variable, model, estimator", [
+    ("DIRECT_LLM_MODEL", "gpt-6.2-sol", "Responses"),
+    ("MAIN_LLM_MODEL", "gpt-6-luna", "legacy chat"),
+    ("PREPROCESS_LLM_MODEL", "gpt-6-luna", "legacy chat"),
+    ("MAIN_LLM_FALLBACK_MODEL", "gpt-6-luna", "legacy chat"),
+])
+def test_unpriceable_model_override_is_refused(p03, caplog, variable, model, estimator):
+    p03.registry()
+    p03.env(MAIN_LLM_FALLBACK_PROVIDER="openai", **{variable: model})
+    message = assert_refused(p03, caplog, variable, estimator)
+    assert model not in message
+
+
+def test_responses_override_follows_the_estimator_table(p03, monkeypatch, tmp_path, caplog):
+    p03.registry()
+    p03.env(DIRECT_LLM_MODEL="gpt-6.2-sol")
+    pricing = json.loads(llm_responses.PRICING_PATH.read_text(encoding="utf-8"))
+    rates = {"input": 2.0, "cached_input": 0.2, "output": 10.0}
+    pricing["models"]["gpt-6.2-sol"] = {"short_context": rates}
+    path = tmp_path / "pricing.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(llm_responses, "PRICING_PATH", path)
+        path.write_text(json.dumps(pricing), encoding="utf-8")
+        assert_refused(p03, caplog, "DIRECT_LLM_MODEL", "Responses")
+        pricing["models"]["gpt-6.2-sol"]["long_context"] = rates
+        path.write_text(json.dumps(pricing), encoding="utf-8")
+        assert p03.load()["DIRECT_LLM_MODEL"] == "gpt-6.2-sol"
+
+
+def test_chat_override_follows_the_estimator_table(p03, monkeypatch):
+    import stt_function_v3
+
+    p03.registry()
+    p03.env(MAIN_LLM_MODEL="gpt-6-luna")
+    monkeypatch.setitem(llm_responses.LEGACY_CHAT_PRICE_PER_1M, "gpt-6-luna", (0.1, 0.5))
+    model = p03.load()["MAIN_LLM_MODEL"]
+    assert model == "gpt-6-luna"
+    assert stt_function_v3._estimate_llm_cost_usd(model, 1_000_000, 1_000_000) == pytest.approx(0.6)
+
+
+def test_load_config_uses_latest_validated_model_settings_without_reload(p03):
+    p03.registry()
+    p03.load()
+    p03.env(DIRECT_LLM_MODEL="gpt-5-nano-2025-08-07", DIRECT_LLM_REASONING_EFFORT="high")
+    config = main.load_config()
+    assert config["DIRECT_LLM_MODEL"] == "gpt-5-nano-2025-08-07"
+    assert config["MAIN_LLM_OUTPUT_SUFFIX"] == "luna-high"
+
+
 # --- R307: registry values reach load_config, legacy main model included ------------------
 
 def _distinct(data):
     node(data, "pipeline_mode")["value"] = "legacy_two_stage"
-    node(data, "direct", "model")["value"] = "gpt-6.2-sol"
+    node(data, "direct", "model")["value"] = "gpt-5-nano-2025-08-07"
     node(data, "direct", "reasoning_effort")["value"] = "high"
     node(data, "direct", "output_suffix")["value"] = "luna-high"
     node(data, "direct", "max_input")["value"] = 150000
     node(data, "direct", "max_output")["value"] = 16000
     node(data, "legacy_two_stage", "main")["model"] = "gpt-5-nano-2025-08-07"
-    node(data, "legacy_two_stage", "preprocess")["model"] = "gpt-6-luna"
+    node(data, "legacy_two_stage", "preprocess")["model"] = "gpt-5-mini-2025-08-07"
 
 
 def test_registry_values_reach_load_config_including_the_legacy_main_model(p03):
     p03.registry(_distinct)
     config = p03.load()
+    assert p03_config.get_config_dict()["DIRECT_LLM_MODEL"] == "gpt-5-nano-2025-08-07"
     assert {key: config[key] for key in LLM_KEYS} == {
-        "MAIN_LLM_PROVIDER": "openai", "MAIN_LLM_MODEL": "gpt-5-nano-2025-08-07", "DIRECT_LLM_MODEL": "gpt-6.2-sol",
+        "MAIN_LLM_PROVIDER": "openai", "MAIN_LLM_MODEL": "gpt-5-nano-2025-08-07",
+        "DIRECT_LLM_MODEL": "gpt-5-nano-2025-08-07",
         "LLM_PIPELINE_MODE": "legacy_two_stage", "DIRECT_LLM_REASONING_EFFORT": "high",
         "DIRECT_MAX_INPUT_TOKENS": 150000, "DIRECT_MAX_OUTPUT_TOKENS": 16000, "MAIN_LLM_FALLBACK_PROVIDER": "",
-        "MAIN_LLM_FALLBACK_MODEL": "", "MAIN_LLM_OUTPUT_SUFFIX": "5-mini", "PREPROCESS_LLM_MODEL": "gpt-6-luna"}
+        "MAIN_LLM_FALLBACK_MODEL": "", "MAIN_LLM_OUTPUT_SUFFIX": "5-mini",
+        "PREPROCESS_LLM_MODEL": "gpt-5-mini-2025-08-07"}
     p03.env(MAIN_LLM_MODEL="gpt-5-mini-2025-08-07", LLM_PIPELINE_MODE="direct_luna")
     config = p03.load()
     assert config["MAIN_LLM_MODEL"] == "gpt-5-mini-2025-08-07", "the variable wins over the registry"
@@ -381,3 +461,55 @@ def test_benchmark_refuses_an_invalid_registry_before_writing(p03, tmp_path):
     with pytest.raises(RegistryError):
         benchmark.main(["--stage", "preprocess", "--no-judge", "--output-dir", str(out)])
     assert not out.exists()
+
+
+@pytest.mark.parametrize("env, field", [
+    ({"MAIN_LLM_OUTPUT_SUFFIX": "luna_medium"}, "MAIN_LLM_OUTPUT_SUFFIX"),
+    ({"DIRECT_LLM_MODEL": "gpt-6.2-sol"}, "DIRECT_LLM_MODEL"),
+    ({"OPENAI_API_KEY": ""}, "OPENAI_API_KEY"),
+])
+def test_v5_benchmark_refuses_invalid_live_config_before_artifacts_or_client(
+        p03, tmp_path, monkeypatch, env, field):
+    import openai
+    from benchmarks.llm import v5_single_pass
+
+    p03.registry()
+    p03.env(**env)
+    source = tmp_path / "source.txt"
+    source.write_text("Synthetic transcript for the offline regression test.", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"sources": [
+        {"category": category, "video_id": category, "source_path": str(source)} for category in ("a", "b", "c")
+    ]}), encoding="utf-8")
+    out = tmp_path / "bench-out"
+    clients = []
+
+    def fake_client():
+        clients.append(True)
+        return v5_single_pass.FakeClient()
+
+    monkeypatch.setattr(openai, "OpenAI", fake_client)
+    monkeypatch.setattr(v5_single_pass.stt.tiktoken, "get_encoding", lambda _: SimpleNamespace(encode=str.split))
+    monkeypatch.setattr(sys, "argv", ["v5_single_pass", "--manifest", str(manifest), "--out", str(out), "--arms", "B"])
+    with pytest.raises(ValueError, match=field):
+        v5_single_pass.main()
+    assert not out.exists()
+    assert not Path(os.environ["DATA_ROOT"]).exists()
+    assert not clients
+
+
+def test_retry_command_refuses_invalid_override_before_client(p03, tmp_path, monkeypatch):
+    from scripts import retry_small_summary_auto_subs as retry
+
+    p03.registry()
+    p03.env(MAIN_LLM_OUTPUT_SUFFIX="luna_medium")
+    base = tmp_path / "base"
+    summary = base / "output_new" / "summary" / "abcdefghijk_summary.txt"
+    summary.parent.mkdir(parents=True)
+    summary.write_text("small", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["retry", "--base-path", str(base)])
+    monkeypatch.setattr(main, "initialize_clients", lambda _: pytest.fail("client created before validation"))
+    with pytest.raises(ValueError, match="MAIN_LLM_OUTPUT_SUFFIX"):
+        retry.main()
+    assert summary.read_text(encoding="utf-8") == "small"
+    assert not Path(os.environ["DATA_ROOT"]).exists()

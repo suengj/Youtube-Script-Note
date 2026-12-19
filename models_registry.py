@@ -9,8 +9,8 @@ that is absent.
 - The registry (``uses.p03.transcript_note`` and every model it names) is validated in full
   before the environment is read, so an override cannot hide an invalid registry value.
 - Each override is then validated the same way (allowed mode and effort, positive token limits,
-  registered model of the provider that will be called), so an invalid value stops P03 before
-  any client, request or write.
+  registered model of the selected provider with pricing on its call path), so invalid input
+  stops P03 before any client, request or write.
 - Without ``MODELS_REGISTRY_PATH`` and with no registry at the default path, resolution is
   exactly what it was before the registry: the variable if set, else the code default. An
   explicit ``MODELS_REGISTRY_PATH`` that does not exist is an error.
@@ -21,6 +21,8 @@ import logging
 import os
 from pathlib import Path
 
+from filename_utils import validate_llm_suffix
+from llm_responses import LEGACY_CHAT_PRICE_PER_1M, responses_model_has_pricing
 from models_registry_validation import RegistryError, load_registry
 
 USE = "p03.transcript_note"
@@ -28,18 +30,19 @@ DEFAULT_PATH = "~/work/ai-workflow-registry/models.yaml"
 MODES = ("direct_luna", "legacy_two_stage")
 EFFORTS = ("low", "medium", "high")
 CLIENT_PROVIDERS = ("openai", "openrouter")  # main._create_llm_provider_client
+FIXED_MODEL_PROVIDERS = {"responses_model": "openai", "preprocess_model": "openai"}
 
 # variable: (node under uses.p03.transcript_note, value field, field naming the variable, kind)
 BINDINGS = {
     "LLM_PIPELINE_MODE": (("pipeline_mode",), "value", "env", "mode"),
-    "DIRECT_LLM_MODEL": (("direct", "model"), "value", "env", "openai_model"),
+    "DIRECT_LLM_MODEL": (("direct", "model"), "value", "env", "responses_model"),
     "DIRECT_LLM_REASONING_EFFORT": (("direct", "reasoning_effort"), "value", "env", "effort"),
     "DIRECT_MAX_INPUT_TOKENS": (("direct", "max_input"), "value", "env", "tokens"),
     "DIRECT_MAX_OUTPUT_TOKENS": (("direct", "max_output"), "value", "env", "tokens"),
     "MAIN_LLM_OUTPUT_SUFFIX": (("direct", "output_suffix"), "value", "env", "suffix"),
     "MAIN_LLM_PROVIDER": (("legacy_two_stage", "main"), "provider", "provider_env", "provider"),
     "MAIN_LLM_MODEL": (("legacy_two_stage", "main"), "model", "env", "main_model"),
-    "PREPROCESS_LLM_MODEL": (("legacy_two_stage", "preprocess"), "model", "env", "openai_model"),
+    "PREPROCESS_LLM_MODEL": (("legacy_two_stage", "preprocess"), "model", "env", "preprocess_model"),
     "MAIN_LLM_FALLBACK_PROVIDER": (("legacy_two_stage", "fallback"), None, "provider_env", "fallback_provider"),
     "MAIN_LLM_FALLBACK_MODEL": (("legacy_two_stage", "fallback"), None, "model_env", "fallback_model"),
 }
@@ -109,7 +112,7 @@ class _Registry:
             _fail(".".join(("uses", USE) + path), "must be a mapping of " + ", ".join(sorted(allowed)))
         return group
 
-    def model(self, model_id, where, provider):
+    def model(self, model_id, where, provider, *, responses=False):
         entry = self.models.get(model_id) if isinstance(model_id, str) else None
         if type(entry) is not dict:
             _fail(where, "names a model the registry does not list")
@@ -119,7 +122,11 @@ class _Registry:
             _fail(where, "names a model whose provider is not registered")
         if provider is not None and entry["provider"] != provider:
             _fail(where, f"must name a model of provider {provider}")
-        return model_id
+        if responses:
+            if not responses_model_has_pricing(model_id):
+                _fail(where, "must name a model with Responses pricing")
+        elif not all(rate > 0 for rate in LEGACY_CHAT_PRICE_PER_1M.get(model_id, (0, 0))):
+            _fail(where, "must name a model with legacy chat pricing")
 
     def value(self, kind, raw, where, from_env, provider=None):
         """The value as P03 consumes it (env: stripped, lower-cased where the code does), validated."""
@@ -146,7 +153,7 @@ class _Registry:
         if kind in ("provider", "fallback_provider") and (text not in CLIENT_PROVIDERS or text not in self.providers):
             _fail(where, "must be a registered provider P03 can call: " + ", ".join(CLIENT_PROVIDERS))
         if kind.endswith("model"):
-            self.model(text, where, provider)
+            self.model(text, where, provider, responses=kind == "responses_model")
         return text
 
     def defaults(self):
@@ -162,7 +169,7 @@ class _Registry:
             node, where = self.node(path), ".".join(("uses", USE) + path)
             if node.get(env_field) != name:  # R305: never read a variable the registry chose
                 _fail(f"{where}.{env_field}", f"must be {name}")
-            provider = {"openai_model": "openai", "main_model": main.get("provider")}.get(kind)
+            provider = main.get("provider") if kind == "main_model" else FIXED_MODEL_PROVIDERS.get(kind)
             if field is None:  # fallback: disabled in the registry, enabled only by the environment
                 if node.get("value") != "none":
                     _fail(f"{where}.value", "must be none")
@@ -183,13 +190,18 @@ class _Registry:
         consumed = {}
         for name, (_, _, _, kind) in BINDINGS.items():
             if name in overrides and kind not in ("suffix", "fallback_provider", "fallback_model"):
-                provider = "openai" if kind == "openai_model" else None
+                provider = FIXED_MODEL_PROVIDERS.get(kind)
                 consumed[name] = self.value(kind, overrides[name], name, True, provider)
             elif name in defaults:
                 consumed[name] = defaults[name]
         main_provider = self.models[consumed["MAIN_LLM_MODEL"]]["provider"]
         if main_provider != consumed["MAIN_LLM_PROVIDER"]:
             _fail("MAIN_LLM_MODEL", "must name a model of MAIN_LLM_PROVIDER")
+        if "MAIN_LLM_OUTPUT_SUFFIX" in overrides:
+            try:
+                validate_llm_suffix(overrides["MAIN_LLM_OUTPUT_SUFFIX"].strip())
+            except ValueError:
+                raise RegistryError("MAIN_LLM_OUTPUT_SUFFIX must be usable in a note filename") from None
         fallback_provider = overrides.get("MAIN_LLM_FALLBACK_PROVIDER", "").strip().lower()
         fallback_model = overrides.get("MAIN_LLM_FALLBACK_MODEL", "").strip()
         if fallback_provider:

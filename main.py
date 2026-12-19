@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 _PROJECT_ROOT = Path(__file__).resolve().parent
 
-# .env + local scratch (TMPDIR, XDG_CACHE_HOME) before yt-dlp import via stt
+# Load .env before resolving configuration.
 load_dotenv(_PROJECT_ROOT / ".env")
 try:
     os.chdir(_PROJECT_ROOT)
@@ -38,8 +38,6 @@ from config import (
     resolve_data_root,
 )
 from models_registry import p03_settings
-
-apply_work_path_scratch_env()
 
 from tqdm import tqdm
 import pandas as pd
@@ -196,9 +194,8 @@ def setup_logging(log_dir: Optional[str] = None) -> logging.Logger:
     
     return logger
 
-# Initialize logger
-logger = setup_logging()
-attach_pipeline_context_filter(logger)
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 
 # Main LLM output length target = token_range × concise input tokens
 MAIN_LLM_TOKEN_RANGE = (1.5, 2.0)
@@ -563,7 +560,7 @@ def summarize_with_pipeline(mode: str, *, direct_client, main_llm, direct_transc
     return text, None
 
 
-def load_config() -> dict:
+def load_config(*, require_credentials: bool = True, prepare_paths: bool = True) -> dict:
     """Load configuration from .env (secrets/paths) and config.py (threshold, rate limiting, channel crawl)."""
     linux_run_root = str(Path.home() / "p03-run")
     default_base = linux_run_root if sys.platform.startswith("linux") else LOCAL_BASE_PATH_DEFAULT
@@ -593,7 +590,8 @@ def load_config() -> dict:
         'YOUTUBE_API_KEY': os.getenv('YOUTUBE_API_KEY', ''),
     }
     try:
-        config.update(get_config_dict())
+        # The freshly resolved LLM settings take precedence over config.py's import snapshot.
+        config.update({key: value for key, value in get_config_dict().items() if key not in config})
     except Exception as e:
         logger.warning(f"config.py load failed ({e}). Using defaults for rate limiting and AUDIO_SIZE_THRESHOLD_MB.")
         config.update({
@@ -665,17 +663,18 @@ def load_config() -> dict:
         config.get('WORK_PATH'),
     )
     
-    # Validate required keys
-    if not config['OPENAI_API_KEY']:
-        raise ValueError("OPENAI_API_KEY가 .env 파일에 설정되지 않았습니다.")
-    if config.get('MAIN_LLM_PROVIDER') == 'openrouter' and not config.get('OPENROUTER_API_KEY'):
-        raise ValueError("MAIN_LLM_PROVIDER=openrouter일 때 OPENROUTER_API_KEY가 .env에 필요합니다.")
-    if config.get('MAIN_LLM_FALLBACK_PROVIDER') == 'openrouter' and not config.get('OPENROUTER_API_KEY'):
-        raise ValueError("MAIN_LLM_FALLBACK_PROVIDER=openrouter일 때 OPENROUTER_API_KEY가 .env에 필요합니다.")
+    # Offline benchmark runs use stubbed clients and need no credentials.
+    if require_credentials:
+        if not config['OPENAI_API_KEY']:
+            raise ValueError("OPENAI_API_KEY가 .env 파일에 설정되지 않았습니다.")
+        if config.get('MAIN_LLM_PROVIDER') == 'openrouter' and not config.get('OPENROUTER_API_KEY'):
+            raise ValueError("MAIN_LLM_PROVIDER=openrouter일 때 OPENROUTER_API_KEY가 .env에 필요합니다.")
+        if config.get('MAIN_LLM_FALLBACK_PROVIDER') == 'openrouter' and not config.get('OPENROUTER_API_KEY'):
+            raise ValueError("MAIN_LLM_FALLBACK_PROVIDER=openrouter일 때 OPENROUTER_API_KEY가 .env에 필요합니다.")
+        if config.get('CHANNEL_CRAWL') and not (config.get('YOUTUBE_API_KEY') or "").strip():
+            raise ValueError("CHANNEL_CRAWL=true일 때 .env에 YOUTUBE_API_KEY가 필요합니다. docs/YOUTUBE_API_SETUP.md 참고.")
     if config.get('MAIN_LLM_FALLBACK_MODEL') and not config.get('MAIN_LLM_FALLBACK_PROVIDER'):
         raise ValueError("MAIN_LLM_FALLBACK_MODEL이 설정되면 MAIN_LLM_FALLBACK_PROVIDER도 필요합니다.")
-    if config.get('CHANNEL_CRAWL') and not (config.get('YOUTUBE_API_KEY') or "").strip():
-        raise ValueError("CHANNEL_CRAWL=true일 때 .env에 YOUTUBE_API_KEY가 필요합니다. docs/YOUTUBE_API_SETUP.md 참고.")
     fallback_bits = ""
     if config.get('MAIN_LLM_FALLBACK_MODEL'):
         fallback_bits = " fallback=%s (%s)" % (
@@ -715,11 +714,12 @@ def load_config() -> dict:
         else:
             logger.info(f"{key} 경로 확인됨: {path}")
 
-    try:
-        os.makedirs(config['DATA_ROOT'], exist_ok=True)
-        logger.info("DATA_ROOT (input/output/channel/queue CSV, video_metadata_live.jsonl): %s", config['DATA_ROOT'])
-    except OSError as e:
-        logger.warning("DATA_ROOT 생성 실패 (%s): %s", config['DATA_ROOT'], e)
+    if prepare_paths:
+        try:
+            os.makedirs(config['DATA_ROOT'], exist_ok=True)
+            logger.info("DATA_ROOT (input/output/channel/queue CSV, video_metadata_live.jsonl): %s", config['DATA_ROOT'])
+        except OSError as e:
+            logger.warning("DATA_ROOT 생성 실패 (%s): %s", config['DATA_ROOT'], e)
 
     log_macos_deadlock_path_warnings(
         logger,
@@ -3153,12 +3153,15 @@ def main(argv=None):
     lock_handle = None
     
     try:
+        config = load_config()
+        apply_work_path_scratch_env()
+        if __name__ == "__main__":
+            attach_pipeline_context_filter(setup_logging())
         logger.info("=" * 60)
         logger.info(f"Speech-to-Text v{APP_VERSION} - Starting Application")
         logger.info(f"Start time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         logger.info("=" * 60)
         
-        config = load_config()
         config["MAX_VIDEOS"] = args.max_videos
         config["VIDEO_ID_FILTER"] = args.video_id
         logger.info("Configuration loaded successfully")
