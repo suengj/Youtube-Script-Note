@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 _PROJECT_ROOT = Path(__file__).resolve().parent
 
-# .env + local scratch (TMPDIR, XDG_CACHE_HOME) before yt-dlp import via stt
+# Load .env before resolving configuration.
 load_dotenv(_PROJECT_ROOT / ".env")
 try:
     os.chdir(_PROJECT_ROOT)
@@ -37,8 +37,7 @@ from config import (
     log_macos_deadlock_path_warnings,
     resolve_data_root,
 )
-
-apply_work_path_scratch_env()
+from models_registry import p03_settings
 
 from tqdm import tqdm
 import pandas as pd
@@ -195,9 +194,8 @@ def setup_logging(log_dir: Optional[str] = None) -> logging.Logger:
     
     return logger
 
-# Initialize logger
-logger = setup_logging()
-attach_pipeline_context_filter(logger)
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 
 # Main LLM output length target = token_range × concise input tokens
 MAIN_LLM_TOKEN_RANGE = (1.5, 2.0)
@@ -562,10 +560,11 @@ def summarize_with_pipeline(mode: str, *, direct_client, main_llm, direct_transc
     return text, None
 
 
-def load_config() -> dict:
+def load_config(*, require_credentials: bool = True, prepare_paths: bool = True) -> dict:
     """Load configuration from .env (secrets/paths) and config.py (threshold, rate limiting, channel crawl)."""
     linux_run_root = str(Path.home() / "p03-run")
     default_base = linux_run_root if sys.platform.startswith("linux") else LOCAL_BASE_PATH_DEFAULT
+    llm = p03_settings()  # environment > models.yaml > code default; raises before any client or write
     config = {
         'BASE_PATH': os.getenv('BASE_PATH', default_base),
         'WORK_PATH': os.getenv('WORK_PATH', '').strip() or (linux_run_root if sys.platform.startswith("linux") else None),
@@ -575,23 +574,24 @@ def load_config() -> dict:
         'OPENAI_API_KEY': os.getenv('OPENAI_API_KEY'),
         'XAI_API_KEY': os.getenv('XAI_API_KEY'),
         'OPENROUTER_API_KEY': os.getenv('OPENROUTER_API_KEY', '').strip(),
-        'MAIN_LLM_PROVIDER': os.getenv('MAIN_LLM_PROVIDER', 'openai').strip().lower(),
-        'MAIN_LLM_MODEL': os.getenv('MAIN_LLM_MODEL', 'gpt-5-mini-2025-08-07').strip(),
-        'DIRECT_LLM_MODEL': os.getenv('DIRECT_LLM_MODEL', 'gpt-6-luna').strip(),
-        'LLM_PIPELINE_MODE': os.getenv('LLM_PIPELINE_MODE', 'legacy_two_stage').strip().lower(),
-        'DIRECT_LLM_REASONING_EFFORT': os.getenv('DIRECT_LLM_REASONING_EFFORT', 'medium').strip().lower(),
-        'DIRECT_MAX_INPUT_TOKENS': int(os.getenv('DIRECT_MAX_INPUT_TOKENS', '200000')),
-        'DIRECT_MAX_OUTPUT_TOKENS': int(os.getenv('DIRECT_MAX_OUTPUT_TOKENS', '32000')),
-        'MAIN_LLM_FALLBACK_PROVIDER': os.getenv('MAIN_LLM_FALLBACK_PROVIDER', '').strip().lower(),
-        'MAIN_LLM_FALLBACK_MODEL': os.getenv('MAIN_LLM_FALLBACK_MODEL', '').strip(),
-        'MAIN_LLM_OUTPUT_SUFFIX': os.getenv('MAIN_LLM_OUTPUT_SUFFIX', '5-mini').strip(),  # 5-mini=gpt-5-mini, dS4f=deepseek
-        'PREPROCESS_LLM_MODEL': os.getenv('PREPROCESS_LLM_MODEL', 'gpt-5-nano-2025-08-07').strip(),
+        'MAIN_LLM_PROVIDER': llm.get('MAIN_LLM_PROVIDER', 'openai').strip().lower(),
+        'MAIN_LLM_MODEL': llm.get('MAIN_LLM_MODEL', 'gpt-5-mini-2025-08-07').strip(),
+        'DIRECT_LLM_MODEL': llm.get('DIRECT_LLM_MODEL', 'gpt-6-luna').strip(),
+        'LLM_PIPELINE_MODE': llm.get('LLM_PIPELINE_MODE', 'legacy_two_stage').strip().lower(),
+        'DIRECT_LLM_REASONING_EFFORT': llm.get('DIRECT_LLM_REASONING_EFFORT', 'medium').strip().lower(),
+        'DIRECT_MAX_INPUT_TOKENS': int(llm.get('DIRECT_MAX_INPUT_TOKENS', '200000')),
+        'DIRECT_MAX_OUTPUT_TOKENS': int(llm.get('DIRECT_MAX_OUTPUT_TOKENS', '32000')),
+        'MAIN_LLM_FALLBACK_PROVIDER': llm.get('MAIN_LLM_FALLBACK_PROVIDER', '').strip().lower(),
+        'MAIN_LLM_FALLBACK_MODEL': llm.get('MAIN_LLM_FALLBACK_MODEL', '').strip(),
+        'MAIN_LLM_OUTPUT_SUFFIX': llm.get('MAIN_LLM_OUTPUT_SUFFIX', '5-mini').strip(),  # 5-mini=gpt-5-mini, dS4f=deepseek
+        'PREPROCESS_LLM_MODEL': llm.get('PREPROCESS_LLM_MODEL', 'gpt-5-nano-2025-08-07').strip(),
         'PROXY_ADDRESS': os.getenv('PROXY_ADDRESS', ''),
         'YOUTUBE_COOKIES_FILE': os.getenv('YOUTUBE_COOKIES_FILE', ''),
         'YOUTUBE_API_KEY': os.getenv('YOUTUBE_API_KEY', ''),
     }
     try:
-        config.update(get_config_dict())
+        # The freshly resolved LLM settings take precedence over config.py's import snapshot.
+        config.update({key: value for key, value in get_config_dict().items() if key not in config})
     except Exception as e:
         logger.warning(f"config.py load failed ({e}). Using defaults for rate limiting and AUDIO_SIZE_THRESHOLD_MB.")
         config.update({
@@ -663,17 +663,18 @@ def load_config() -> dict:
         config.get('WORK_PATH'),
     )
     
-    # Validate required keys
-    if not config['OPENAI_API_KEY']:
-        raise ValueError("OPENAI_API_KEY가 .env 파일에 설정되지 않았습니다.")
-    if config.get('MAIN_LLM_PROVIDER') == 'openrouter' and not config.get('OPENROUTER_API_KEY'):
-        raise ValueError("MAIN_LLM_PROVIDER=openrouter일 때 OPENROUTER_API_KEY가 .env에 필요합니다.")
-    if config.get('MAIN_LLM_FALLBACK_PROVIDER') == 'openrouter' and not config.get('OPENROUTER_API_KEY'):
-        raise ValueError("MAIN_LLM_FALLBACK_PROVIDER=openrouter일 때 OPENROUTER_API_KEY가 .env에 필요합니다.")
+    # Offline benchmark runs use stubbed clients and need no credentials.
+    if require_credentials:
+        if not config['OPENAI_API_KEY']:
+            raise ValueError("OPENAI_API_KEY가 .env 파일에 설정되지 않았습니다.")
+        if config.get('MAIN_LLM_PROVIDER') == 'openrouter' and not config.get('OPENROUTER_API_KEY'):
+            raise ValueError("MAIN_LLM_PROVIDER=openrouter일 때 OPENROUTER_API_KEY가 .env에 필요합니다.")
+        if config.get('MAIN_LLM_FALLBACK_PROVIDER') == 'openrouter' and not config.get('OPENROUTER_API_KEY'):
+            raise ValueError("MAIN_LLM_FALLBACK_PROVIDER=openrouter일 때 OPENROUTER_API_KEY가 .env에 필요합니다.")
+        if config.get('CHANNEL_CRAWL') and not (config.get('YOUTUBE_API_KEY') or "").strip():
+            raise ValueError("CHANNEL_CRAWL=true일 때 .env에 YOUTUBE_API_KEY가 필요합니다. docs/YOUTUBE_API_SETUP.md 참고.")
     if config.get('MAIN_LLM_FALLBACK_MODEL') and not config.get('MAIN_LLM_FALLBACK_PROVIDER'):
         raise ValueError("MAIN_LLM_FALLBACK_MODEL이 설정되면 MAIN_LLM_FALLBACK_PROVIDER도 필요합니다.")
-    if config.get('CHANNEL_CRAWL') and not (config.get('YOUTUBE_API_KEY') or "").strip():
-        raise ValueError("CHANNEL_CRAWL=true일 때 .env에 YOUTUBE_API_KEY가 필요합니다. docs/YOUTUBE_API_SETUP.md 참고.")
     fallback_bits = ""
     if config.get('MAIN_LLM_FALLBACK_MODEL'):
         fallback_bits = " fallback=%s (%s)" % (
@@ -713,11 +714,12 @@ def load_config() -> dict:
         else:
             logger.info(f"{key} 경로 확인됨: {path}")
 
-    try:
-        os.makedirs(config['DATA_ROOT'], exist_ok=True)
-        logger.info("DATA_ROOT (input/output/channel/queue CSV, video_metadata_live.jsonl): %s", config['DATA_ROOT'])
-    except OSError as e:
-        logger.warning("DATA_ROOT 생성 실패 (%s): %s", config['DATA_ROOT'], e)
+    if prepare_paths:
+        try:
+            os.makedirs(config['DATA_ROOT'], exist_ok=True)
+            logger.info("DATA_ROOT (input/output/channel/queue CSV, video_metadata_live.jsonl): %s", config['DATA_ROOT'])
+        except OSError as e:
+            logger.warning("DATA_ROOT 생성 실패 (%s): %s", config['DATA_ROOT'], e)
 
     log_macos_deadlock_path_warnings(
         logger,
@@ -3151,12 +3153,15 @@ def main(argv=None):
     lock_handle = None
     
     try:
+        config = load_config()
+        apply_work_path_scratch_env()
+        if __name__ == "__main__":
+            attach_pipeline_context_filter(setup_logging())
         logger.info("=" * 60)
         logger.info(f"Speech-to-Text v{APP_VERSION} - Starting Application")
         logger.info(f"Start time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         logger.info("=" * 60)
         
-        config = load_config()
         config["MAX_VIDEOS"] = args.max_videos
         config["VIDEO_ID_FILTER"] = args.video_id
         logger.info("Configuration loaded successfully")

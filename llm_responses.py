@@ -3,15 +3,47 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-import stt_function_v3 as stt
-
 ROOT = Path(__file__).resolve().parent
 PRICING_PATH = ROOT / "pricing" / "openai_pricing_2026-10-01.json"
+
+# USD per million input and output tokens for the legacy chat path.
+LEGACY_CHAT_PRICE_PER_1M = {
+    "gpt-5-mini-2025-08-07": (0.25, 2.00),
+    "gpt-5-nano-2025-08-07": (0.05, 0.40),
+    "openai/gpt-5-mini": (0.25, 2.00),
+    "google/gemini-2.5-flash": (0.30, 2.50),
+    "deepseek/deepseek-v4-flash": (0.14, 0.28),
+}
+
+
+def _read_responses_pricing():
+    return json.loads(PRICING_PATH.read_text(encoding="utf-8"))
+
+
+def responses_model_has_pricing(model: str) -> bool:
+    """Require usable rates for both context tiers of the Responses estimator."""
+    try:
+        manifest = _read_responses_pricing()
+        model_data = manifest["models"][model]
+        if int(manifest["long_context_boundary_tokens"]) <= 0:
+            return False
+        for tier in ("short_context", "long_context"):
+            rates = model_data[tier]
+            if not all(type(rates[key]) in (int, float) and math.isfinite(rates[key]) and rates[key] > 0
+                       for key in ("input", "output")):
+                return False
+            if not all(type(rate) in (int, float) and math.isfinite(rate) and rate >= 0
+                       for rate in (rates["cached_input"], rates.get("cache_write", 0))):
+                return False
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, AttributeError):
+        return False
+    return True
 
 
 @dataclass
@@ -74,7 +106,7 @@ def _price(model: str, input_tokens: Optional[int], cached: Optional[int], cache
     if any(v is None for v in (input_tokens, output, cached)):
         return None, {}, None
     try:
-        manifest = json.loads(PRICING_PATH.read_text(encoding="utf-8"))
+        manifest = _read_responses_pricing()
         model_data = manifest["models"][model]
     except (OSError, KeyError, ValueError):
         return None, {}, None
@@ -99,6 +131,8 @@ def call_responses(client, model: str, instructions: str, input_text: str, effor
                    max_output_tokens: int = 32000, retries: int = 2, backoff_s: float = 0.25,
                    sample_video_id: Optional[str] = None, source_text: Optional[str] = None):
     """Return (visible output, UsageRecord); retry only errors accepted by the legacy classifier."""
+    from stt_function_v3 import _is_retryable_llm_error
+
     if effort not in {"low", "medium", "high"}:
         raise ValueError("effort must be low, medium, or high")
     source_sha = hashlib.sha256((source_text if source_text is not None else input_text).encode("utf-8")).hexdigest()
@@ -115,7 +149,7 @@ def call_responses(client, model: str, instructions: str, input_text: str, effor
             )
         except Exception as exc:
             rec.attempt_errors.append({"attempt": attempt, "category": _error_category(exc)})
-            if attempt >= max_attempts or not stt._is_retryable_llm_error(exc):
+            if attempt >= max_attempts or not _is_retryable_llm_error(exc):
                 rec.status = "error"
                 rec.latency_s = round(time.monotonic() - started, 3)
                 raise ResponsesCallError(_error_category(exc), str(exc), rec) from exc

@@ -10,6 +10,7 @@ import tiktoken
 from urllib.parse import urlparse, parse_qs
 import logging
 from dotenv import load_dotenv
+from llm_responses import LEGACY_CHAT_PRICE_PER_1M as _LLM_PRICE_PER_1M
 
 try:
     import yt_dlp
@@ -1529,15 +1530,6 @@ def response_text_o4(INPUT_QUERY, client, model = "o4-mini-2025-04-16"):
     
     return response_text
 
-
-
-_LLM_PRICE_PER_1M = {
-    "gpt-5-mini-2025-08-07": (0.25, 2.00),
-    "gpt-5-nano-2025-08-07": (0.05, 0.40),
-    "openai/gpt-5-mini": (0.25, 2.00),
-    "google/gemini-2.5-flash": (0.30, 2.50),
-    "deepseek/deepseek-v4-flash": (0.14, 0.28),
-}
 
 
 def _estimate_llm_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:

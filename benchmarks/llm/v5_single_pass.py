@@ -108,7 +108,9 @@ def _render(output: str, out_path: Path, source: dict, suffix: str) -> str:
 
 
 def run(manifest_path: Path, out: Path, arms: list[str], dry_run: bool) -> None:
-    from main import INPUT_PROMPT, TOKEN_INPUT_ROLE, build_token_query
+    from main import INPUT_PROMPT, TOKEN_INPUT_ROLE, build_token_query, load_config
+
+    load_config(require_credentials=not dry_run, prepare_paths=False)
 
     token_count_method = "tiktoken cl100k_base"
     original_get_encoding = stt.tiktoken.get_encoding

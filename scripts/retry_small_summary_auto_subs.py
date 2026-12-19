@@ -126,7 +126,7 @@ def process_one_vid(
         output_md_path = os.getenv("OUTPUT_MD_PATH", "")
 
     # Prompts (same as main.py)
-    from main import INPUT_PROMPT, MAIN_LLM_TOKEN_RANGE, TOKEN_INPUT_ROLE, build_token_query, initialize_clients, load_config  # noqa: E402
+    from main import INPUT_PROMPT, MAIN_LLM_TOKEN_RANGE, TOKEN_INPUT_ROLE, build_token_query  # noqa: E402
 
     if dry_run:
         logger.info("[DRY-RUN] Would process VID: %s", vid)
@@ -339,26 +339,10 @@ def main() -> None:
         logger.info("Dry-run: would process %d VIDs (summary overwrite, MD overwrite if exists)", len(deduped))
         return
 
-    # Load config and OpenAI client
-    try:
-        from main import load_config
-        config = load_config()
-    except Exception as e:
-        logger.warning("main.load_config failed: %s. Using minimal config.", e)
-        try:
-            from config import get_config_dict, resolve_data_root
-        except ImportError:
-            get_config_dict = None  # type: ignore
-            resolve_data_root = lambda bp, wp=None: os.path.abspath(bp)  # type: ignore
-        config = {"BASE_PATH": base, "WORK_PATH": None, "OUTPUT_MD_PATH": os.getenv("OUTPUT_MD_PATH", "")}
-        config["DATA_ROOT"] = resolve_data_root(base, os.getenv("WORK_PATH", "").strip() or None)
-        if get_config_dict:
-            try:
-                config.update(get_config_dict())
-            except Exception:
-                pass
+    from main import apply_work_path_scratch_env, initialize_clients, load_config
 
-    from main import initialize_clients
+    config = load_config()
+    apply_work_path_scratch_env()
     openai_client, _, main_llm = initialize_clients(config)
 
     success = 0
