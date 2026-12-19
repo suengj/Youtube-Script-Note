@@ -14,8 +14,6 @@ from scripts.md_mobile_utils import (  # noqa: E402
     normalize_obsidian_callouts,
 )
 
-PILOT_DIR = PROJECT_ROOT / "experiments" / "mobile_md_pilot"
-
 
 def test_normalize_callout_body_prefix():
     broken = """> [!note]- Insights

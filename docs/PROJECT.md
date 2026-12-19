@@ -48,15 +48,9 @@ p03_speech2text/
 ├── video_metadata_live.jsonl   # 신규 배치 메타 (DATA_ROOT)
 ├── video_metadata_merged.jsonl # merge 결과 (DATA_ROOT 기본; 구버전은 BASE_PATH 폴백 가능)
 ├── scripts/               # 유틸 스크립트
-│   ├── build_note_catalog.py      # Phase 0: note_catalog.jsonl
-│   ├── audit_note_catalog.py      # Phase 0: 갭 리포트
-│   ├── backfill_frontmatter_recent.py  # Phase 1.5
 │   ├── build_daily_digest.py      # Phase 1b: digest/YYYY_MM_DD.md
 │   ├── md_mobile_utils.py         # Phase 1b: YAML+본문 조립
 │   ├── note_catalog_utils.py      # catalog / frontmatter 공통
-│   └── smoke_test_main_llm.py     # main LLM primary + fallback smoke test
-├── experiments/
-│   └── run_mobile_md_pilot.py     # Phase 1a pilot
 ├── audio/                 # 다운로드된 오디오 파일 저장
 ├── output_new/
 │   ├── full/             # 전체 전사 텍스트 저장

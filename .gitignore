@@ -46,7 +46,6 @@ video_metadata_*.jsonl
 # LLM benchmark artifacts (harness code tracked)
 /artifacts/
 
-# Blind-test artifacts (script + SCORING.md kept)
 experiments/**/vtt/
 experiments/**/00_preprocessed/
 experiments/**/sample_*/
