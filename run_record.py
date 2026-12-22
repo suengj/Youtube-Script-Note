@@ -32,11 +32,20 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 SKIPPED_STATUSES = {"already_existed", "live_scheduled", "video_unavailable", "skipped_auto_subs_only",
                     "passed_shorts", "oversized_file", "NO_AUTO_CAPTION"}
-_SECRET = re.compile(r"(?i)((?:key|token|secret|password|authorization)[\"']?\s*[=:]\s*)[^\s&,\"']+")
+_SECRETS = (re.compile(r"(?i)\b((?:bearer|basic)\s+)[^\s,;\"']+"),
+            re.compile(r"(?i)((?:key|token|secret|password|authorization)[\"']?\s*[=:]\s*[\"']?)"
+                       r"(?!bearer\s|basic\s)[^\s&,;\"']+"))
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _masked(text) -> str:
+    text = str(text)
+    for pattern in _SECRETS:
+        text = pattern.sub(r"\1***", text)
+    return text
 
 
 def _load(path: Path) -> dict:
@@ -131,7 +140,7 @@ class RunRecord:
         if stage:
             self.record["stage"] = stage
         self._stop_reason = "run_failed"
-        self._end("failed", _SECRET.sub(r"\1***", str(reason))[:300])
+        self._end("failed", _masked(reason)[:300])
 
     def finish(self) -> None:
         self._summarise()

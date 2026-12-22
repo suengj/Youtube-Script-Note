@@ -2250,6 +2250,7 @@ def process_videos(config: dict):
                     imported = import_manual_urls_from_sheet.import_from_sheet(data_root, since=since) or {}
                     run_record.manual_rows("sheet", imported.get("skipped") or {})
                     run_record.left_over("sheet_import_cap", imported.get("deferred") or 0)
+                    run_record.warn(imported.get("error"))
                 except Exception as exc:
                     logger.warning("Manual Google Sheet import failed; continuing batch: %s: %s", type(exc).__name__, exc)
                     _mark_inventory_incomplete("sheet_import_failed")
@@ -2923,7 +2924,7 @@ def process_videos(config: dict):
             logger.info("budget reached: processed %d, remaining %d", picked_videos, remaining)
         return budget_stopped
 
-    retry_reserve_seconds = float(config.get("RETRY_BUDGET_RESERVE_MIN", 10)) * 60
+    retry_reserve_seconds = float(config.get("RETRY_BUDGET_RESERVE_MIN", 30)) * 60
 
     def _retries_deferred(position: int) -> bool:
         """Retries come last: leave them for the next run when time is short or YouTube keeps refusing."""

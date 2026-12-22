@@ -70,8 +70,9 @@ FILTERING_SHORTS_MINUTES = 3
 CRAWL_QUEUE_MAX_RETRIES = 4
 # RETRY_MAX_PER_RUN: 한 실행에서 새 영상과 수동 입력 뒤에 처리하는 재시도(자막 재확인 포함) 최대 개수
 RETRY_MAX_PER_RUN = 10
-# RETRY_BUDGET_RESERVE_MIN: 실행 예산이 이 시간(분)보다 적게 남으면 재시도를 시작하지 않음
-RETRY_BUDGET_RESERVE_MIN = 10
+# RETRY_BUDGET_RESERVE_MIN: 실행 예산이 이 시간(분)보다 적게 남으면 재시도를 시작하지 않음.
+# 예산 100분이면 70분까지만 시작: 영상 1개 최대 8분 + 대기 6분 + 마무리 4분을 더해도 90분 안에 끝남
+RETRY_BUDGET_RESERVE_MIN = 30
 # MANUAL_MAX_RETRIES: 수동 입력 영상의 최대 시도 횟수
 MANUAL_MAX_RETRIES = 2
 

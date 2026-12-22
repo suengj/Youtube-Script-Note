@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 import channel_crawl as cc
+import config as p03_config
 import main
 from job_workspace import VideoJobWorkspace, cleanup_stale_jobs
 
@@ -60,7 +61,6 @@ def test_a_failure_after_a_paid_call_is_tried_only_twice():
     ("This video is available to this channel’s members on level: Gold", "members_only"),
     ("This video has been removed by the uploader", "removed"),
     ("This video is no longer available because the account has been terminated", "removed"),
-    ("input_too_long: 900000; manual review required", "input_too_long"),
 ])
 def test_permanent_reasons_are_final_at_once(message, reason):
     queue = _fail(_queue({}), "SOURCE_UNAVAILABLE", message)
@@ -73,7 +73,16 @@ def test_permanent_reasons_are_final_at_once(message, reason):
 @pytest.mark.parametrize("message", [
     "Sign in to confirm you're not a bot", "HTTP Error 429", "Premieres in 5 hours", None, float("nan"), ""])
 def test_temporary_reasons_are_not_permanent(message):
-    assert cc.permanent_failure_reason(message) == ""
+    assert cc.permanent_failure_reason(message, "download_failed") == ""
+
+
+@pytest.mark.parametrize("status", ["api_error", "manual_review", "file_error", "mlx_error", "error"])
+def test_the_same_words_about_a_model_or_a_file_are_not_about_the_video(status):
+    assert _fail(_queue({}), status, "This model is no longer available").iloc[0]["terminal_reason"] == ""
+    assert _fail(_queue({}), status, "input_too_long: 9; manual review required").iloc[0][
+        "terminal_reason"] == "input_too_long"
+    old = _queue({"status": "failed", "retry_count": 2, "last_error": "This model is no longer available"})
+    assert not cc.schedule_unspaced_retries(old, _output(("video000000", status)), MAX, NOW).iloc[0]["terminal_reason"]
 
 
 @pytest.mark.parametrize("age_hours, wait_hours", [(1, 47), (30, 24), (400, 24), (-200, 72)])
@@ -145,7 +154,7 @@ def test_exhausted_failures_get_exactly_one_more_attempt():
                     "last_attempted_at": "2026-12-10T00:00:00Z"},
                    {"status": "failed", "retry_count": 2, "last_error": "Private video"},
                    {"status": "failed", "retry_count": 1, "last_error": "x", "last_attempted_at": "2026-12-23T03:00:00Z"})
-    queue = cc.schedule_unspaced_retries(queue, None, MAX, NOW)
+    queue = cc.schedule_unspaced_retries(queue, _output(("video000001", "SOURCE_UNAVAILABLE")), MAX, NOW)
     assert queue["terminal_reason"].tolist() == ["", "private", ""]
     assert _ids(cc.select_process_candidates(queue, MAX, now=NOW)) == ["video000000"]
     queue = _fail(queue)
@@ -199,3 +208,73 @@ def test_a_paid_summary_outlives_the_longest_retry_gap(tmp_path):
         os.utime(job.root, (stamp, stamp))
     cleanup_stale_jobs(str(tmp_path), max_age_sec=6 * 3600)
     assert [os.path.isdir(job.root) for job in (paid, plain, ancient)] == [True, False, False]
+
+
+@pytest.fixture
+def discovery(tmp_path, monkeypatch):
+    """The real queue build with the real config; only the YouTube API is replaced."""
+    channel = "UC" + "a" * 22
+    pd.DataFrame([{**dict.fromkeys(cc.CHANNEL_DF_COLUMNS, ""), "channel_url": "https://youtube.test/a",
+                   "channel_id": channel, "uploads_playlist_id": "UU" + "a" * 22,
+                   "last_discovered_published_at": "2026-12-01T00:00:00Z"}]).to_csv(
+        tmp_path / cc.CHANNEL_DF_FILENAME, index=False, encoding="utf-8-sig")
+    monkeypatch.setattr(cc, "fetch_channel_via_api", lambda _key, _cid, uploads_id=None, **_: ([], "", uploads_id))
+
+    def build(queue, output=None, **overrides):
+        cc.save_crawl_queue_df(str(tmp_path), queue.assign(channel_id=channel))
+        report = {}
+        config = {**p03_config.get_config_dict(), "CHANNEL_CRAWL": True, "YOUTUBE_API_KEY": "synthetic", **overrides}
+        _queue_after, candidates, _shorts = cc.build_queue_and_get_candidates(
+            str(tmp_path), config, output if output is not None else _output(), discovery_report=report)
+        return candidates, report
+    return build
+
+
+def _failed(count, retries=1, **updates):
+    return [{"status": "failed", "retry_count": retries, "last_error": "x",
+             "next_retry_at": "2026-12-02T00:00:00Z", **updates}] * count
+
+
+def test_a_batch_schedules_the_old_backlog(discovery):
+    old = {"last_attempted_at": "2026-12-02T00:00:00Z"}
+    candidates, report = discovery(
+        _queue({"status": "failed", "retry_count": 2, "last_error": "x", **old}, {"status": "done", **old}, {}),
+        _output(("video000001", "NO_AUTO_CAPTION"), ("video000001", "already_existed")))
+    assert sorted(_ids(candidates)) == ["video000000", "video000001", "video000002"]
+    assert _ids(candidates)[0] == "video000002"
+    assert report["retry_schedule"] == {"due": 2, "waiting": 0}
+
+
+def test_a_batch_uses_the_configured_retry_cap(discovery):
+    queue = _queue(*_failed(15))
+    candidates, report = discovery(queue)
+    assert len(candidates) == p03_config.RETRY_MAX_PER_RUN == 10 and report["retry_schedule"]["due"] == 15
+    assert len(discovery(queue, RETRY_MAX_PER_RUN=3)[0]) == 3
+
+
+def test_a_batch_allows_every_spaced_attempt(discovery):
+    last = len(cc.RETRY_DELAYS_HOURS)
+    candidates, _ = discovery(_queue(*_failed(1, retries=last), *_failed(1, retries=last + 1)))
+    assert _ids(candidates) == ["video000000"]
+
+
+def test_a_terminal_reason_is_final_in_the_inventory_scope(discovery):
+    _, report = discovery(_queue(*_failed(1, next_retry_at="", terminal_reason="private"),
+                                 *_failed(1, retries=0, last_error="NO_AUTO_CAPTION", caption_checks="3",
+                                          next_retry_at="", terminal_reason="no_auto_caption"), *_failed(1)))
+    assert report["retry_exhausted_video_ids"] == ["video000000", "video000001"]
+    assert "video000002" not in report["queue_scope_outcomes"]
+
+
+def test_the_reset_script_clears_the_retry_state(tmp_path, monkeypatch):
+    from scripts import reset_download_failed_by_date as reset
+    queue = _fail(_fail(_queue({}), "NO_AUTO_CAPTION"), "download_failed", "Private video")
+    cc.save_crawl_queue_df(str(tmp_path), queue)
+    pd.DataFrame([{"date": "2026-12-23", "url": "https://www.youtube.com/watch?v=video000000",
+                   "v_id": "video000000", "status": "download_failed"}]).to_csv(
+        tmp_path / "output_df_new.csv", index=False)
+    monkeypatch.setattr("sys.argv", ["reset", "--date", "2026-12-23", "--data-root", str(tmp_path)])
+    reset.main()
+    loaded = cc.load_crawl_queue_df(str(tmp_path))
+    assert loaded.iloc[0][["status", "retry_count", *cc.RETRY_STATE_COLUMNS]].tolist() == ["queued", 0, "", "", ""]
+    assert _ids(cc.select_process_candidates(loaded, MAX, now=NOW)) == ["video000000"]

@@ -5,7 +5,9 @@ import os
 import pandas as pd
 import pytest
 
+import config as p03_config
 import main
+import manual_video_input as mvi
 from pipeline_models import VideoProcessResult
 from run_record import RunRecord
 from tests.test_run_budget_min import _Claims, _Writer, budget_run  # noqa: F401 (fixture)
@@ -66,6 +68,16 @@ def test_failure_keeps_the_counts_and_hides_secrets(tmp_path):
     assert last["counts"]["succeeded"] == 1 and last["left_over_by_reason"] == {"run_failed": 1}
 
 
+@pytest.mark.parametrize("text, shown", [
+    ("Authorization: Bearer abc.def", "Authorization: Bearer ***"), ("basic YWJjOmRlZg== refused", "basic *** refused"),
+    ("Authorization: abc.def; retry", "Authorization: ***; retry"), ('{"api_key": "abc.def", "n": 1}', '{"api_key": "***", "n": 1}'),
+    ("GET /v?part=id&access_token=abc.def&n=1", "GET /v?part=id&access_token=***&n=1"), ("quota exceeded", "quota exceeded")])
+def test_credentials_are_masked_whole(tmp_path, text, shown):
+    record = _started(tmp_path)
+    record.fail(text)
+    assert _last(tmp_path)["reason"] == shown
+
+
 def test_a_killed_batch_is_closed_by_the_next_one(tmp_path):
     killed = _started(tmp_path)
     path = tmp_path / "run_records" / "last-run.json"
@@ -98,14 +110,15 @@ def test_recording_problems_never_stop_the_batch(tmp_path):
 def batch(budget_run, monkeypatch, tmp_path):  # noqa: F811
     """A batch with one new channel video, two manual videos and three retries."""
     config, sink, _ = budget_run
-    config.update(CHANNEL_CRAWL=True, _RUN_RECORD=RunRecord(config["DATA_ROOT"]))
+    config.update(CHANNEL_CRAWL=True, RETRY_BUDGET_RESERVE_MIN=p03_config.RETRY_BUDGET_RESERVE_MIN,
+                  _RUN_RECORD=RunRecord(config["DATA_ROOT"]))
     rows = [{"url": f"https://youtu.be/{vid}", "video_id": vid, "is_retry": vid.startswith("retry"),
              "last_error": "NO_AUTO_CAPTION" if vid == "retry000001" else "x"}
             for vid in ("newvideo001", "retry000001", "retry000002", "retry000003")]
     seen, clock, results = [], [0.0], {}
 
     def build(_root, _config, _output, discovery_report=None, **_kwargs):
-        discovery_report.update(complete=True, discovery_complete=True, retry_schedule={"due": 5, "waiting": 9})
+        discovery_report.update(complete=True, discovery_complete=True, retry_schedule={"due": run.due, "waiting": 9})
         return None, pd.DataFrame(rows), []
 
     def process(**kwargs):
@@ -116,6 +129,10 @@ def batch(budget_run, monkeypatch, tmp_path):  # noqa: F811
                                   metadata_updates={"drive_verified": True})
 
     pd.DataFrame(columns=["v_id", "status", "url", "date"]).to_csv(tmp_path / "data" / "output_df_new.csv", index=False)
+    for name in (main.channel_crawl.CHANNEL_DF_FILENAME, main.channel_crawl.CRAWL_QUEUE_FILENAME):
+        (tmp_path / "data" / name).write_text("only its presence is checked\n")
+    ledger = tmp_path / "data" / "manual_input_status.csv"
+    mvi.save_ledger(mvi.read_ledger(ledger), ledger)
     monkeypatch.setattr(main.channel_crawl, "build_queue_and_get_candidates", build)
     monkeypatch.setattr(main.channel_crawl, "inventory_cutoff_snapshot", lambda *_: {})
     monkeypatch.setattr(main.channel_crawl, "update_channel_last_processed_from_queue", lambda *_, **__: None)
@@ -133,7 +150,7 @@ def batch(budget_run, monkeypatch, tmp_path):  # noqa: F811
         config["_RUN_RECORD"].finish()
         return [vid for vid, _ in seen], _last(tmp_path / "data")
 
-    run.config, run.results, run.seen = config, results, seen
+    run.config, run.results, run.seen, run.due = config, results, seen, 5
     return run
 
 
@@ -148,7 +165,7 @@ def test_retries_run_after_new_and_manual_videos(batch):
 
 
 def test_retries_do_not_start_when_little_time_is_left(batch):
-    batch.config["SECONDS_PER_VIDEO"] = 23 * 60  # 92 minutes after four videos, 8 left
+    batch.config["SECONDS_PER_VIDEO"] = 18 * 60  # the first retry starts at 54 minutes, the next would at 72
     order, last = batch()
     assert order[3:] == ["retry000001"]
     assert last["status"] == "incomplete"
@@ -168,6 +185,54 @@ def test_time_running_out_on_new_videos_is_visible(batch):
     order, last = batch()
     assert order == ["newvideo001"]
     assert last["status"] == "incomplete" and last["left_over_by_reason"]["run_budget"] == 5
+
+
+def _sheet(monkeypatch, tmp_path, result):
+    key = tmp_path / "sa.json"
+    key.write_text("{}")
+    monkeypatch.setenv("P03_SHEET_IMPORT_ENABLED", "1")
+    monkeypatch.setenv("P03_SHEET_IMPORT_SINCE", "2026-10-01")
+    monkeypatch.setenv("P03_GOOGLE_SA_JSON", str(key))
+    monkeypatch.setattr(main.import_manual_urls_from_sheet, "import_from_sheet", lambda *_, **__: result)
+
+
+def test_an_unreadable_sheet_is_not_full_success(batch, monkeypatch, tmp_path):
+    batch.due = 3
+    assert batch()[1]["status"] == "ok"
+    batch.config["_RUN_RECORD"] = RunRecord(tmp_path / "data")
+    _sheet(monkeypatch, tmp_path, {"new": 0, "deferred": 0, "error": "sheet_read_failed"})
+    _, last = batch()
+    assert (last["status"], last["warnings"]) == ("incomplete", ["sheet_read_failed"])
+
+
+def test_sheet_rows_over_the_cap_are_left_over(batch, monkeypatch, tmp_path):
+    batch.due = 3
+    _sheet(monkeypatch, tmp_path, {"new": 5, "deferred": 4, "skipped": {"date_ambiguous": 2}})
+    _, last = batch()
+    assert last["status"] == "incomplete" and last["left_over_by_reason"] == {"sheet_import_cap": 4}
+    assert last["manual_rows_skipped"]["sheet"] == {"date_ambiguous": 2}
+
+
+def test_inventory_warnings_reach_the_record(batch, monkeypatch):
+    batch.due = 3
+    monkeypatch.setenv("P03_SHEET_IMPORT_ENABLED", "1")
+    monkeypatch.setenv("P03_SHEET_IMPORT_SINCE", "not-a-date")
+    _, last = batch()
+    assert (last["status"], last["warnings"]) == ("incomplete", ["sheet_import_cutoff_invalid"])
+
+
+def test_manual_videos_keep_their_own_attempt_limit(batch, monkeypatch, tmp_path):
+    """Two attempts are the end for a manual video, and it must not take the slot of the next one."""
+    settings = p03_config.get_config_dict()
+    batch.config.update({name: settings[name] for name in ("CRAWL_QUEUE_MAX_RETRIES", "MANUAL_MAX_RETRIES")})
+    monkeypatch.setenv("P03_MANUAL_MAX", "1")
+    ledger = mvi.read_ledger(tmp_path / "data" / "manual_input_status.csv")
+    for _ in range(2):
+        ledger = mvi.upsert_ledger(ledger, video_id="abcdefghijk", canonical_url="https://youtu.be/abcdefghijk",
+                                   source_url="https://youtu.be/abcdefghijk", status="retryable_failed", attempted=True)
+    mvi.save_ledger(ledger, tmp_path / "data" / "manual_input_status.csv")
+    order, _ = batch()
+    assert "lmnopqrstuv" in order and "abcdefghijk" not in order
 
 
 def test_a_failed_discovery_is_a_failed_run(batch, monkeypatch):

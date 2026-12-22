@@ -103,13 +103,15 @@ CAPTION_FIRST_RECHECK_HOURS = 48
 CAPTION_FIRST_RECHECK_MAX_HOURS = 72
 CAPTION_RECHECK_GAP_HOURS = 24
 CAPTION_LATER_CHECKS = 2
+# Only these statuses carry YouTube's own words about the video. An LLM, API or file
+# error can use the same words ("model is no longer available") about something else.
+SOURCE_FAILURE_STATUSES = {"download_failed", "SOURCE_UNAVAILABLE", "source_unavailable", VIDEO_UNAVAILABLE_STATUS}
 PERMANENT_FAILURE_MARKERS = (
     ("members_only", ("members-only", "members only", "available to this channel's members",
                       "join this channel to get access")),
     ("private", ("private video", "video is private")),
     ("removed", ("removed by the uploader", "removed by uploader", "video has been removed",
                  "no longer available", "has been terminated")),
-    ("input_too_long", ("input_too_long",)),
 )
 VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
 _COVERAGE_CLASSIFICATIONS = {
@@ -704,9 +706,13 @@ def _iso(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def permanent_failure_reason(error_text: Any) -> str:
-    """Name the permanent reason in a downloader message, or "" when a retry can help."""
+def permanent_failure_reason(error_text: Any, status: str) -> str:
+    """Name the permanent reason in a failure message, or "" when a retry can help."""
     text = _cell_text(error_text).replace("\u2019", "'").casefold()
+    if "input_too_long" in text:
+        return "input_too_long"
+    if status not in SOURCE_FAILURE_STATUSES:
+        return ""
     return next((reason for reason, markers in PERMANENT_FAILURE_MARKERS
                  if any(marker in text for marker in markers)), "")
 
@@ -747,8 +753,10 @@ def schedule_unspaced_retries(queue_df, output_df, max_retries: int, now: Option
     q = queue_df.copy()
     _ensure_retry_columns(q)
     no_caption_ids = set()
+    last_status = {}
     if output_df is not None and {"v_id", "status"}.issubset(getattr(output_df, "columns", ())):
         history = output_df[["v_id", "status"]].astype(str).apply(lambda col: col.str.strip())
+        last_status = dict(zip(history["v_id"], history["status"]))
         candidates = set(history.loc[history["status"] == NO_AUTO_CAPTION_STATUS, "v_id"])
         history = history[history["v_id"].isin(candidates)]
         latest = history.drop_duplicates(subset=["v_id"], keep="last")
@@ -772,7 +780,7 @@ def schedule_unspaced_retries(queue_df, output_df, max_retries: int, now: Option
     failures = q.index[unchecked & (status == "failed") & ~q.index.isin(captions)]
     revived = 0
     for idx in failures:
-        reason = permanent_failure_reason(q.at[idx, "last_error"])
+        reason = permanent_failure_reason(q.at[idx, "last_error"], last_status.get(video_ids.at[idx], ""))
         count = _cell_count(q.at[idx, "retry_count"])
         if reason:
             q.at[idx, "terminal_reason"] = reason
@@ -1001,7 +1009,7 @@ def apply_result_to_queue(queue_df, video_id: str, status: str, error_msg: Optio
         q.at[idx, "done_at"] = now_iso
         q.at[idx, "last_error"] = ""
         if status == VIDEO_UNAVAILABLE_STATUS:
-            q.at[idx, "terminal_reason"] = permanent_failure_reason(error_msg) or VIDEO_UNAVAILABLE_STATUS
+            q.at[idx, "terminal_reason"] = permanent_failure_reason(error_msg, status) or VIDEO_UNAVAILABLE_STATUS
     elif status == NO_AUTO_CAPTION_STATUS:
         checks = _cell_count(q.at[idx, "caption_checks"]) + 1
         q.at[idx, "status"] = "failed"
@@ -1023,7 +1031,7 @@ def apply_result_to_queue(queue_df, video_id: str, status: str, error_msg: Optio
         q.at[idx, "retry_count"] = failures
         q.at[idx, "last_error"] = (error_msg or status or "failed")
         limit = PAID_STAGE_MAX_FAILURES if status in PAID_STAGE_STATUSES else len(RETRY_DELAYS_HOURS) + 1
-        reason = permanent_failure_reason(error_msg) or ("retry_exhausted" if failures >= limit else "")
+        reason = permanent_failure_reason(error_msg, status) or ("retry_exhausted" if failures >= limit else "")
         if reason:
             q.at[idx, "terminal_reason"] = reason
         else:
