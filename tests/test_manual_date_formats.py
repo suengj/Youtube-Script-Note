@@ -1,11 +1,12 @@
 """SUE-2752: dates people type in the sheet, and a reason for every skipped row."""
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
 
 import manual_video_input as mvi
 import processed_video_registry as pvr
+from scripts import import_manual_urls_from_sheet as importer
 from scripts.import_manual_urls_from_sheet import import_rows
 
 
@@ -29,6 +30,17 @@ def test_unambiguous_dates_are_read_as_written(text):
 ])
 def test_other_dates_are_not_guessed(text, reason):
     assert mvi.parse_input_date_reason(text) == (None, reason)
+
+
+def test_dates_after_tomorrow_in_kst_are_not_used():
+    today = (datetime.now(timezone.utc) + timedelta(hours=9)).date()
+    assert mvi.parse_input_date_reason((today + timedelta(days=1)).isoformat())[1] == ""
+    assert mvi.parse_input_date_reason((today + timedelta(days=3)).isoformat()) == (None, "date_future")
+    skipped = mvi.SkippedRows("input_df")
+    rows, _ = mvi.select_manual_input_rows(_frame([("https://youtu.be/aaaaaaaaaaa", "2099-01-01"),
+                                                   ("https://youtu.be/bbbbbbbbbbb", "2026-11-08")]),
+                                           "2026-11-01", 1, skipped=skipped)
+    assert rows == ["https://youtu.be/bbbbbbbbbbb"] and skipped.counts == {"date_future": 1}
 
 
 def _frame(rows):
@@ -72,3 +84,18 @@ def test_importer_accepts_the_same_dates_and_reports_what_it_skips(tmp_path):
     assert (result["new"], result["deferred"]) == (1, 1)
     assert result["skipped"] == {"date_ambiguous": 1, "before_cutoff": 1, "url_unsupported": 1, "url_missing": 1}
     assert pd.read_csv(data / "input_df.csv")["url"].tolist() == ["https://youtu.be/bbbbbbbbbbb"]
+
+
+def test_importer_names_the_state_it_could_not_read(tmp_path, monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise OSError("synthetic")
+    rows = [["URL", "Source", "Download 여부"]]
+    assert importer.import_from_sheet(tmp_path)["error"] == "processed_registry_missing"
+    assert import_rows(rows, tmp_path / "input_df.csv", tmp_path)["error"] == "processed_registry_missing"
+    pvr.write_registry(pd.DataFrame(columns=pvr.REGISTRY_COLUMNS), pvr.registry_path(tmp_path))
+    monkeypatch.setattr(importer, "_read_sheet_rows", lambda *_: rows)
+    assert "error" not in importer.import_from_sheet(tmp_path, dry_run=True)
+    monkeypatch.setattr(importer, "processed_id_union", fail)
+    assert importer.import_from_sheet(tmp_path)["error"] == "processed_state_read_failed"
+    monkeypatch.setattr(importer, "_read_sheet_rows", fail)
+    assert importer.import_from_sheet(tmp_path)["error"] == "sheet_read_failed"

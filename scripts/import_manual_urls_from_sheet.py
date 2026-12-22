@@ -51,6 +51,12 @@ def _write_frame_atomic(frame, path: Path, encoding: str) -> None:
             os.unlink(tmp)
 
 
+def _refused(error: str) -> dict:
+    """Result of an import that could not decide what is new; `error` tells it from an empty Sheet."""
+    return {"new": 0, "deferred": 0, "already_processed": 0,
+            "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0, "error": error}
+
+
 def import_rows(rows, input_path: Path, data_root: Path, *, since: str | None = None,
                 max_new: int | None = 5, dry_run: bool = False):
     import pandas as pd
@@ -65,8 +71,7 @@ def import_rows(rows, input_path: Path, data_root: Path, *, since: str | None = 
     registry = processed_ids(registry_path)
     if registry is None:
         logging.getLogger(__name__).warning("processed_videos.csv is missing; sheet import is fail-closed")
-        return {"new": 0, "deferred": 0, "already_processed": 0,
-                "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0}
+        return _refused("processed_registry_missing")
     url_i = next(i for i, h in enumerate(headers) if h.casefold() == "url")
     def col(name):
         return next((i for i, h in enumerate(headers) if h.casefold() == name.casefold()), None)
@@ -118,8 +123,7 @@ def import_rows(rows, input_path: Path, data_root: Path, *, since: str | None = 
             sheet_rows=[rows[header_idx], *rows[header_idx + 1:]], input_df=input_df)
     except Exception as exc:
         logging.getLogger(__name__).warning("Processed-state read/validation failed; refusing new imports: %s", exc)
-        return {"new": 0, "deferred": 0, "already_processed": 0,
-                "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0}
+        return _refused("processed_state_read_failed")
     input_ids = input_video_ids(input_df, normalize_youtube_url)
     for reason, row_number, vid, raw_date in bad_dates:
         skipped.add("already_processed" if vid and vid in all_processed | input_ids else reason,
@@ -193,8 +197,7 @@ def import_from_sheet(data_root: str | Path, *, spreadsheet_id: str | None = Non
     root = Path(data_root)
     if processed_ids(root / "processed_videos.csv") is None:
         logging.getLogger(__name__).warning("processed_videos.csv is missing; sheet import is fail-closed")
-        return {"new": 0, "deferred": 0, "already_processed": 0,
-                "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0}
+        return _refused("processed_registry_missing")
     if max_new := os.getenv("P03_SHEET_IMPORT_MAX"):
         try:
             max_new = int(max_new)
@@ -213,8 +216,7 @@ def import_from_sheet(data_root: str | Path, *, spreadsheet_id: str | None = Non
         # A failed Sheet read cannot establish which new rows are safe to import.
         logging.getLogger(__name__).warning(
             "Google Sheet read failed; refusing new imports: %s", exc)
-        return {"new": 0, "deferred": 0, "already_processed": 0,
-                "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0}
+        return _refused("sheet_read_failed")
     return import_rows(rows, root / "input_df.csv", root, since=since, max_new=max_new, dry_run=dry_run)
 
 

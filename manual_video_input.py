@@ -9,7 +9,7 @@ import re
 import tempfile
 import time
 import unicodedata
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -54,9 +54,13 @@ def parse_input_date_reason(value) -> tuple[date | None, str]:
         match = form.fullmatch(raw)
         if match:
             try:
-                return date(int(match[1]), int(match[3]), int(match[4])), ""
+                parsed = date(int(match[1]), int(match[3]), int(match[4]))
             except ValueError:
                 return None, "date_invalid"
+            # One day of slack: the writer's clock can be ahead of KST. A later date is a typo
+            # that would keep the first place in the newest-first queue.
+            tomorrow = (datetime.now(timezone.utc) + timedelta(hours=9)).date() + timedelta(days=1)
+            return (None, "date_future") if parsed > tomorrow else (parsed, "")
     return None, "date_ambiguous" if _AMBIGUOUS_DATE.fullmatch(raw) else "date_unrecognized"
 
 
