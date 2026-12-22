@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 JOBS_SUBDIR = os.path.join("tmp", "jobs")
 ACTIVE_JOB_MAX_AGE_SEC = 6 * 3600  # do not delete jobs touched within 6h during cleanup
 GENERATION_CACHE_MAX_BYTES = 64 * 1024 * 1024
+GENERATION_CACHE_NAME = "generation_result.json"
+GENERATED_JOB_MAX_AGE_SEC = 14 * 24 * 3600  # longer than all spaced retries together
 
 
 @dataclass
@@ -53,7 +55,7 @@ class VideoJobWorkspace:
         return os.path.join(self.root, "job_meta.json")
 
     def generation_cache_path(self) -> str:
-        return os.path.join(self.root, "generation_result.json")
+        return os.path.join(self.root, GENERATION_CACHE_NAME)
 
     def load_generation_result(self, *, input_revision: str, model: str, prompt_sha256: str) -> Optional[str]:
         """Load a bounded, revision-bound summary cache; malformed data fails closed."""
@@ -214,10 +216,13 @@ def cleanup_stale_jobs(
     work_path: str,
     *,
     max_age_sec: int = ACTIVE_JOB_MAX_AGE_SEC,
+    generated_max_age_sec: int = GENERATED_JOB_MAX_AGE_SEC,
     dry_run: bool = False,
 ) -> tuple[int, int]:
     """
-    Remove job directories older than max_age_sec.
+    Remove job directories older than max_age_sec. A directory with a generated
+    summary that is not uploaded yet is kept for generated_max_age_sec, so a later
+    retry uploads it instead of paying for the summary again.
     Returns (removed_count, skipped_active_count).
     """
     root = resolve_jobs_root(work_path)
@@ -234,7 +239,8 @@ def cleanup_stale_jobs(
             mtime = os.path.getmtime(job_dir)
         except OSError:
             continue
-        if now - mtime < max_age_sec:
+        generated = os.path.isfile(os.path.join(job_dir, GENERATION_CACHE_NAME))
+        if now - mtime < (max(max_age_sec, generated_max_age_sec) if generated else max_age_sec):
             skipped += 1
             continue
         if dry_run:

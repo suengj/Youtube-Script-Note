@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from manual_video_input import (SHEET_ID, SHEET_TAB, normalize_youtube_url,
+from manual_video_input import (SHEET_ID, SHEET_TAB, SkippedRows, normalize_youtube_url, parse_input_date_reason,
                                 build_sheets_service, read_sheet_rows)  # noqa: E402
 from atomic_io import preserve_replace_permissions  # noqa: E402
 from input_df_csv import read_input_df  # noqa: E402
@@ -22,16 +22,6 @@ from processed_video_registry import (input_video_ids, processed_ids, processed_
 def _read_sheet_rows(spreadsheet_id: str = SHEET_ID, tab: str = SHEET_TAB):
     service = build_sheets_service()
     return read_sheet_rows(service, spreadsheet_id, tab)[1]
-
-
-def _date_ok(value: str, since: str | None) -> bool:
-    if not since:
-        return True
-    s = str(value or "").strip()
-    try:
-        return date.fromisoformat(s[:10]).isoformat() == s[:10] and date.fromisoformat(since) <= date.fromisoformat(s[:10])
-    except ValueError:
-        return False
 
 
 def _valid_date(value: str) -> bool:
@@ -61,6 +51,12 @@ def _write_frame_atomic(frame, path: Path, encoding: str) -> None:
             os.unlink(tmp)
 
 
+def _refused(error: str) -> dict:
+    """Result of an import that could not decide what is new; `error` tells it from an empty Sheet."""
+    return {"new": 0, "deferred": 0, "already_processed": 0,
+            "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0, "error": error}
+
+
 def import_rows(rows, input_path: Path, data_root: Path, *, since: str | None = None,
                 max_new: int | None = 5, dry_run: bool = False):
     import pandas as pd
@@ -75,25 +71,37 @@ def import_rows(rows, input_path: Path, data_root: Path, *, since: str | None = 
     registry = processed_ids(registry_path)
     if registry is None:
         logging.getLogger(__name__).warning("processed_videos.csv is missing; sheet import is fail-closed")
-        return {"new": 0, "deferred": 0, "already_processed": 0,
-                "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0}
+        return _refused("processed_registry_missing")
     url_i = next(i for i, h in enumerate(headers) if h.casefold() == "url")
     def col(name):
         return next((i for i, h in enumerate(headers) if h.casefold() == name.casefold()), None)
     date_i, title_i, source_i = col("Updated/Published Time/"), col("Title"), col("Source")
     download_i = col("Download 여부")
     records = []
+    skipped = SkippedRows("sheet")
+    bad_dates = []
+    since_date = date.fromisoformat(since) if since else None
     counts = {"video": 0, "channel": 0, "playlist": 0, "unsupported": 0}
-    for row in rows[header_idx + 1:]:
+    for row_number, row in enumerate(rows[header_idx + 1:], start=header_idx + 2):
         row = list(row) + [""] * max(0, len(headers) - len(row))
-        if not _date_ok(row[date_i] if date_i is not None else "", since):
-            continue
         url = str(row[url_i] or "").strip()
         if not url:
+            if any(str(cell or "").strip() for cell in row):
+                skipped.add("url_missing")
             continue
         norm = normalize_youtube_url(url)
+        raw_date = row[date_i] if date_i is not None else ""
+        row_date, date_problem = parse_input_date_reason(raw_date)
+        if since_date and date_problem:
+            bad_dates.append((date_problem, row_number, norm["video_id"], raw_date))
+            continue
+        if since_date and row_date < since_date:
+            skipped.add("before_cutoff")
+            continue
+        if norm["kind"] != "video":
+            skipped.add(f"url_{norm['kind']}", row_number)
         counts[norm["kind"] if norm["kind"] in counts else "unsupported"] += 1
-        records.append({"url": url, "norm": norm,
+        records.append({"url": url, "norm": norm, "rank": row_date or date.min,
                         "date": str(row[date_i]).strip() if date_i is not None else "",
                         "title": str(row[title_i]).strip() if title_i is not None else "",
                         "source": str(row[source_i]).strip() if source_i is not None else ""})
@@ -115,9 +123,11 @@ def import_rows(rows, input_path: Path, data_root: Path, *, since: str | None = 
             sheet_rows=[rows[header_idx], *rows[header_idx + 1:]], input_df=input_df)
     except Exception as exc:
         logging.getLogger(__name__).warning("Processed-state read/validation failed; refusing new imports: %s", exc)
-        return {"new": 0, "deferred": 0, "already_processed": 0,
-                "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0}
+        return _refused("processed_state_read_failed")
     input_ids = input_video_ids(input_df, normalize_youtube_url)
+    for reason, row_number, vid, raw_date in bad_dates:
+        skipped.add("already_processed" if vid and vid in all_processed | input_ids else reason,
+                    row_number, vid, raw_date)
     new = []
     seen = set()
     already_success = already_queued = already_processed = 0
@@ -141,7 +151,7 @@ def import_rows(rows, input_path: Path, data_root: Path, *, since: str | None = 
             seen.add(vid)
             new.append(rec)
     # Newest eligible rows get the limited slots first.
-    new.sort(key=lambda rec: rec["date"] or "", reverse=True)
+    new.sort(key=lambda rec: rec["rank"], reverse=True)
     eligible_count = len(new)
     if max_new is not None:
         new = new[:max(0, int(max_new))]
@@ -158,8 +168,12 @@ def import_rows(rows, input_path: Path, data_root: Path, *, since: str | None = 
     print(f"already-processed: {already_processed}")
     print(f"new: {len(new)}")
     print(f"deferred: {deferred}")
+    skipped.log_summary()
+    print(f"skipped: {skipped.counts}")
+    result = {"new": len(new), "deferred": deferred, "already_processed": already_processed, **counts,
+              "total": len(records), "skipped": skipped.counts}
     if dry_run:
-        return {"new": len(new), "deferred": deferred, "already_processed": already_processed, **counts, "total": len(records)}
+        return result
     if new and "manual_imported" not in input_df.columns:
         input_df["manual_imported"] = ""
     for rec in new:
@@ -173,7 +187,7 @@ def import_rows(rows, input_path: Path, data_root: Path, *, since: str | None = 
                 row[c] = val
         input_df.loc[len(input_df)] = row
     _write_frame_atomic(input_df, input_path, encoding)
-    return {"new": len(new), "deferred": deferred, "already_processed": already_processed, **counts, "total": len(records)}
+    return result
 
 
 def import_from_sheet(data_root: str | Path, *, spreadsheet_id: str | None = None,
@@ -183,8 +197,7 @@ def import_from_sheet(data_root: str | Path, *, spreadsheet_id: str | None = Non
     root = Path(data_root)
     if processed_ids(root / "processed_videos.csv") is None:
         logging.getLogger(__name__).warning("processed_videos.csv is missing; sheet import is fail-closed")
-        return {"new": 0, "deferred": 0, "already_processed": 0,
-                "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0}
+        return _refused("processed_registry_missing")
     if max_new := os.getenv("P03_SHEET_IMPORT_MAX"):
         try:
             max_new = int(max_new)
@@ -203,8 +216,7 @@ def import_from_sheet(data_root: str | Path, *, spreadsheet_id: str | None = Non
         # A failed Sheet read cannot establish which new rows are safe to import.
         logging.getLogger(__name__).warning(
             "Google Sheet read failed; refusing new imports: %s", exc)
-        return {"new": 0, "deferred": 0, "already_processed": 0,
-                "video": 0, "channel": 0, "playlist": 0, "unsupported": 0, "total": 0}
+        return _refused("sheet_read_failed")
     return import_rows(rows, root / "input_df.csv", root, since=since, max_new=max_new, dry_run=dry_run)
 
 

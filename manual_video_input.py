@@ -8,7 +8,8 @@ import os
 import re
 import tempfile
 import time
-from datetime import date, datetime, timezone
+import unicodedata
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -27,23 +28,80 @@ IMPORTER_MARKER_COLUMN = "manual_imported"
 HISTORICAL_SKIP_REASON = "historical input_df row before manual cutoff; owner: already processed"
 
 
+_WEEKDAY = r"(?:\s*\(?[월화수목금토일](?:요일)?\)?)?"
+_CLOCK = (r"(?:(?:\s*T\s*|\s+)(?:(?:오전|오후|AM|PM)\s*)?\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?"
+          r"(?:\s*(?:AM|PM))?(?:\s*(?:Z|UTC|KST|[+-]\d{2}:?\d{2}))?)?")
+# Year first only: any other order can be read two ways.
+_DATE_FORMS = tuple(re.compile(form + _WEEKDAY + _CLOCK, re.IGNORECASE) for form in (
+    r"(\d{4})\s*([./-])\s*(\d{1,2})\s*\2\s*(\d{1,2})\.?",
+    r"(\d{4})\s*(년)\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일",
+    r"(20\d{2})()(\d{2})(\d{2})",
+))
+_AMBIGUOUS_DATE = re.compile(
+    r"(?:\d{1,2}\s*[./-]\s*\d{1,2}(?:\s*[./-]\s*(?:\d{4}|\d{1,2}))?\.?|(?:\d{2}년\s*)?\d{1,2}월\s*\d{1,2}일)"
+    + _WEEKDAY + _CLOCK, re.IGNORECASE)
+
+
+def parse_input_date_reason(value) -> tuple[date | None, str]:
+    """Return (date, "") or (None, why the cell cannot be used as a date).
+
+    The written calendar date counts; a time or UTC offset after it does not move it.
+    """
+    raw = unicodedata.normalize("NFKC", str(value if value is not None else "")).strip()
+    if not raw or raw.casefold() in {"nan", "none", "nat"}:
+        return None, "date_missing"
+    for form in _DATE_FORMS:
+        match = form.fullmatch(raw)
+        if match:
+            try:
+                parsed = date(int(match[1]), int(match[3]), int(match[4]))
+            except ValueError:
+                return None, "date_invalid"
+            # One day of slack: the writer's clock can be ahead of KST. A later date is a typo
+            # that would keep the first place in the newest-first queue.
+            tomorrow = (datetime.now(timezone.utc) + timedelta(hours=9)).date() + timedelta(days=1)
+            return (None, "date_future") if parsed > tomorrow else (parsed, "")
+    return None, "date_ambiguous" if _AMBIGUOUS_DATE.fullmatch(raw) else "date_unrecognized"
+
+
 def parse_input_date(value) -> date | None:
-    """Parse input_df dates in the legacy dotted or ISO form."""
-    raw = str(value or "").strip()
-    match = re.fullmatch(r"(\d{4})[.-](\d{1,2})[.-](\d{1,2})", raw)
-    if not match:
-        return None
-    try:
-        return date(*(int(part) for part in match.groups()))
-    except ValueError:
-        return None
+    return parse_input_date_reason(value)[0]
 
 
-def select_manual_input_rows(input_df, cutoff: str | None, max_rows: int | None = 5, *, exclude_ids=None):
+class SkippedRows:
+    """Counts every skipped manual row by reason and logs the ones the owner can fix."""
+
+    # Normal cases, thousands per run; counted only.
+    QUIET = {"before_cutoff", "already_processed", "duplicate_row", "over_run_cap", "url_missing",
+             "not_imported_and_no_cutoff"}
+    MAX_LINES = 50
+
+    def __init__(self, source: str):
+        self.source = source
+        self.counts: dict[str, int] = {}
+        self._lines = 0
+
+    def add(self, reason: str, row_number=None, item: str = "", detail: str = "") -> None:
+        self.counts[reason] = self.counts.get(reason, 0) + 1
+        if reason in self.QUIET:
+            return
+        self._lines += 1
+        if self._lines <= self.MAX_LINES:
+            logging.getLogger(__name__).warning("Manual row skipped: source=%s row=%s video=%s reason=%s value=%r",
+                                                self.source, row_number, item or "-", reason, str(detail)[:60])
+
+    def log_summary(self) -> None:
+        logging.getLogger(__name__).info("Manual rows skipped in %s: %s%s", self.source, self.counts or "none",
+            f" ({self._lines - self.MAX_LINES} rows not listed)" if self._lines > self.MAX_LINES else "")
+
+
+def select_manual_input_rows(input_df, cutoff: str | None, max_rows: int | None = 5, *, exclude_ids=None,
+                             skipped: SkippedRows | None = None):
     """Return eligible rows in newest-first order, plus all eligible video IDs.
 
     When cutoff is absent or invalid, only rows explicitly marked by the sheet
     importer are eligible. The caller owns warning logging for that fallback.
+    Every row that is left out is reported to `skipped` with its reason.
     """
     import pandas as pd
 
@@ -56,24 +114,29 @@ def select_manual_input_rows(input_df, cutoff: str | None, max_rows: int | None 
     except ValueError:
         pass
     has_cutoff = valid_cutoff is not None
+    skipped = skipped if skipped is not None else SkippedRows("input_df")
+    excluded = {str(value).strip() for value in (exclude_ids or ()) if str(value).strip()}
     eligible = []
     eligible_ids = set()
     if input_df is None or "url" not in input_df.columns:
         return [], eligible_ids
     for ordinal, (_, row) in enumerate(input_df.iterrows()):
         url = str(row.get("url", "") or "").strip()
-        if not url:
+        if not url or url.casefold() == "nan":
+            skipped.add("url_missing")
             continue
+        row_date, date_problem = parse_input_date_reason(row.get("date", ""))
+        reason = ""
         if has_cutoff:
-            row_date = parse_input_date(row.get("date", ""))
-            if row_date is None or row_date < valid_cutoff:
-                continue
-            rank_date = row_date
-        else:
-            marker = str(row.get(IMPORTER_MARKER_COLUMN, "") or "").strip().lower()
-            if marker not in {"1", "true", "yes", "y"}:
-                continue
-            rank_date = parse_input_date(row.get("date", "")) or date.min
+            reason = date_problem or ("before_cutoff" if row_date < valid_cutoff else "")
+        elif str(row.get(IMPORTER_MARKER_COLUMN, "") or "").strip().lower() not in {"1", "true", "yes", "y"}:
+            reason = "not_imported_and_no_cutoff"
+        if reason:
+            vid = normalize_youtube_url(url).get("video_id") if reason != "before_cutoff" else ""
+            skipped.add("already_processed" if vid and vid in excluded else reason,
+                        ordinal + 2, vid, row.get("date", ""))
+            continue
+        rank_date = row_date or date.min
         item = normalize_youtube_url(url)
         if item["kind"] == "video":
             eligible_ids.add(item["video_id"])
@@ -85,14 +148,18 @@ def select_manual_input_rows(input_df, cutoff: str | None, max_rows: int | None 
     for item in eligible:
         identity = item[1]
         if identity in seen:
+            skipped.add("duplicate_row")
             continue
         seen.add(identity)
         unique.append(item)
-    excluded = {str(value).strip() for value in (exclude_ids or ()) if str(value).strip()}
-    candidates = [item[3] for item in unique
-                  if normalize_youtube_url(item[3]).get("video_id") not in excluded]
-    if max_rows is not None:
-        candidates = candidates[:max(0, int(max_rows))]
+    candidates = []
+    for item in unique:
+        if normalize_youtube_url(item[3]).get("video_id") in excluded:
+            skipped.add("already_processed")
+        elif max_rows is not None and len(candidates) >= max(0, int(max_rows)):
+            skipped.add("over_run_cap")
+        else:
+            candidates.append(item[3])
     return candidates, eligible_ids
 
 

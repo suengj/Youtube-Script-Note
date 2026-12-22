@@ -113,14 +113,16 @@ def main() -> None:
         return
 
     q["video_id"] = q["video_id"].astype(str).str.strip()
+    blank_columns = [col for col in ("last_error", "last_attempted_at", "done_at", "next_retry_at",
+                                     "caption_checks", "terminal_reason") if col in q.columns]
+    q[blank_columns] = q[blank_columns].astype(object)  # an all-empty column loads as numbers and refuses ""
     n_reset = 0
     for vid in vids:
         for idx in q.index[q["video_id"] == vid].tolist():
             q.at[idx, "status"] = "queued"
             q.at[idx, "retry_count"] = 0
-            for col in ("last_error", "last_attempted_at", "done_at"):
-                if col in q.columns:
-                    q.at[idx, col] = ""
+            for col in blank_columns:
+                q.at[idx, col] = ""
             n_reset += 1
 
     qt = queue_path.with_suffix(".csv.tmp")
