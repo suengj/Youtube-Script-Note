@@ -14,7 +14,7 @@ import re
 import csv
 import logging
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -73,11 +73,15 @@ CRAWL_QUEUE_COLUMNS = [
     "default_audio_lang",
     "auto_sub_only",
     "obsidian",
+    "next_retry_at",    # failed row: not selected before this UTC time
+    "caption_checks",   # number of attempts that found no caption track
+    "terminal_reason",  # failed row: why it is never selected again
 ]
-# obsidian was added after the queue schema was established and remains an
-# optional migration column. Every other queue column participates in reading,
-# writing, selection, or inventory coverage and must be present on disk.
-CRAWL_QUEUE_REQUIRED_COLUMNS = set(CRAWL_QUEUE_COLUMNS) - {OBSIDIAN_COLUMN}
+RETRY_STATE_COLUMNS = ("next_retry_at", "caption_checks", "terminal_reason")
+# obsidian and the retry state were added after the queue schema was established
+# and remain optional migration columns. Every other queue column participates in
+# reading, writing, selection, or inventory coverage and must be present on disk.
+CRAWL_QUEUE_REQUIRED_COLUMNS = set(CRAWL_QUEUE_COLUMNS) - {OBSIDIAN_COLUMN, *RETRY_STATE_COLUMNS}
 CHANNEL_DF_REQUIRED_COLUMNS = set(CHANNEL_DF_COLUMNS) - {OBSIDIAN_COLUMN}
 DONE_STATUSES = {"success", "already_existed", "oversized_file"}
 SKIPPED_AUTO_SUBS_ONLY_STATUS = "skipped_auto_subs_only"
@@ -85,6 +89,28 @@ FAILED_STATUSES = {"error", "download_failed", "mlx_error", "captions_error", "S
 SHORTS_STATUS = "passed_shorts"
 LIVE_SCHEDULED_STATUS = "live_scheduled"
 VIDEO_UNAVAILABLE_STATUS = "video_unavailable"
+NO_AUTO_CAPTION_STATUS = "NO_AUTO_CAPTION"
+
+# Spaced retries (SUE-2752). Hours to wait after the 1st, 2nd and 3rd failure; the
+# 4th failure is final. An attempt that may have been billed keeps the old limit.
+RETRY_DELAYS_HOURS = (6, 24, 72)
+PAID_STAGE_STATUSES = {"api_error", "manual_review"}
+PAID_STAGE_MAX_FAILURES = 2
+# Rows that failed this often before spacing existed get exactly one more attempt.
+LEGACY_MAX_FAILURES = 2
+# Captions often appear a day or two after upload.
+CAPTION_FIRST_RECHECK_HOURS = 48
+CAPTION_FIRST_RECHECK_MAX_HOURS = 72
+CAPTION_RECHECK_GAP_HOURS = 24
+CAPTION_LATER_CHECKS = 2
+PERMANENT_FAILURE_MARKERS = (
+    ("members_only", ("members-only", "members only", "available to this channel's members",
+                      "join this channel to get access")),
+    ("private", ("private video", "video is private")),
+    ("removed", ("removed by the uploader", "removed by uploader", "video has been removed",
+                 "no longer available", "has been terminated")),
+    ("input_too_long", ("input_too_long",)),
+)
 VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
 _COVERAGE_CLASSIFICATIONS = {
     "success-verified",
@@ -629,6 +655,9 @@ def load_crawl_queue_df(base_path: str):
         for col in CRAWL_QUEUE_COLUMNS:
             if col != "retry_count":
                 df[col] = df[col].astype(object)
+        for col in RETRY_STATE_COLUMNS:
+            df[col] = df[col].map(_cell_text)
+        df["caption_checks"] = df["caption_checks"].map(lambda value: str(_cell_count(value) or ""))
         return df
     except Exception as e:
         raise CoverageStateReadError("crawl_queue", path, e) from e
@@ -656,6 +685,108 @@ def save_crawl_queue_df(base_path: str, queue_df) -> None:
                 time.sleep(2 * (attempt + 1))
                 continue
             raise
+
+
+def _cell_text(value: Any) -> str:
+    """Queue cell as text; blank, None and NaN are all the empty string."""
+    text = "" if value is None or value != value else str(value).strip()
+    return "" if text.casefold() == "nan" else text
+
+
+def _cell_count(value: Any) -> int:
+    try:
+        return max(0, int(float(_cell_text(value) or 0)))
+    except (ValueError, OverflowError):
+        return 0
+
+
+def _iso(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def permanent_failure_reason(error_text: Any) -> str:
+    """Name the permanent reason in a downloader message, or "" when a retry can help."""
+    text = _cell_text(error_text).replace("\u2019", "'").casefold()
+    return next((reason for reason, markers in PERMANENT_FAILURE_MARKERS
+                 if any(marker in text for marker in markers)), "")
+
+
+def _caption_recheck_at(row, checks: int, checked_at: datetime) -> datetime:
+    """When to look for captions again after `checks` attempts found none."""
+    due = checked_at + timedelta(hours=CAPTION_RECHECK_GAP_HOURS)
+    if checks <= 1:
+        first_seen = (_parse_iso_date(_cell_text(row.get("published_at")))
+                      or _parse_iso_date(_cell_text(row.get("discovered_at"))))
+        if first_seen:
+            due = max(due, min(first_seen + timedelta(hours=CAPTION_FIRST_RECHECK_HOURS),
+                               checked_at + timedelta(hours=CAPTION_FIRST_RECHECK_MAX_HOURS)))
+    return due
+
+
+def _retry_delay(failures: int) -> timedelta:
+    index = min(max(failures, 1), len(RETRY_DELAYS_HOURS)) - 1
+    return timedelta(hours=RETRY_DELAYS_HOURS[index])
+
+
+def _ensure_retry_columns(queue_df) -> None:
+    for col in RETRY_STATE_COLUMNS:
+        if col not in queue_df.columns:
+            queue_df[col] = ""
+        queue_df[col] = queue_df[col].astype(object)
+
+
+def schedule_unspaced_retries(queue_df, output_df, max_retries: int, now: Optional[datetime] = None):
+    """Give rows written before spaced retries existed a place in the schedule.
+
+    Runs every batch and changes a row once. Videos dropped after a single caption
+    check get their later checks, and exhausted failures get one last attempt.
+    """
+    if queue_df is None or len(queue_df) == 0:
+        return queue_df
+    now = now or datetime.utcnow()
+    q = queue_df.copy()
+    _ensure_retry_columns(q)
+    no_caption_ids = set()
+    if output_df is not None and {"v_id", "status"}.issubset(getattr(output_df, "columns", ())):
+        history = output_df[["v_id", "status"]].astype(str).apply(lambda col: col.str.strip())
+        candidates = set(history.loc[history["status"] == NO_AUTO_CAPTION_STATUS, "v_id"])
+        history = history[history["v_id"].isin(candidates)]
+        latest = history.drop_duplicates(subset=["v_id"], keep="last")
+        # Later runs skipped these videos as "already_existed" without looking again.
+        dropped = set(latest.loc[latest["status"].isin({NO_AUTO_CAPTION_STATUS, "already_existed"}), "v_id"])
+        no_caption_ids = dropped - set(history.loc[history["status"] == "success", "v_id"])
+    video_ids = q["video_id"].astype(str).str.strip()
+    status = q["status"].astype(str).str.strip()
+    unscheduled = (q["next_retry_at"].map(_cell_text) == "") & (q["terminal_reason"].map(_cell_text) == "")
+    unchecked = unscheduled & (q["caption_checks"].map(_cell_count) == 0)
+    waiting_live = q["last_error"].map(_cell_text) == LIVE_SCHEDULED_STATUS
+
+    captions = q.index[unchecked & ~waiting_live & video_ids.isin(no_caption_ids) & status.isin({"done", "failed"})]
+    for idx in captions:
+        checked_at = _parse_iso_date(_cell_text(q.at[idx, "last_attempted_at"])) or now
+        q.at[idx, "status"] = "failed"
+        q.at[idx, "done_at"] = ""
+        q.at[idx, "last_error"] = NO_AUTO_CAPTION_STATUS
+        q.at[idx, "caption_checks"] = "1"
+        q.at[idx, "next_retry_at"] = _iso(_caption_recheck_at(q.loc[idx], 1, checked_at))
+    failures = q.index[unchecked & (status == "failed") & ~q.index.isin(captions)]
+    revived = 0
+    for idx in failures:
+        reason = permanent_failure_reason(q.at[idx, "last_error"])
+        count = _cell_count(q.at[idx, "retry_count"])
+        if reason:
+            q.at[idx, "terminal_reason"] = reason
+        elif count < LEGACY_MAX_FAILURES:
+            attempted = _parse_iso_date(_cell_text(q.at[idx, "last_attempted_at"])) or now
+            q.at[idx, "next_retry_at"] = _iso(attempted + _retry_delay(count))
+        elif count < max_retries:
+            q.at[idx, "retry_count"] = max_retries - 1
+            q.at[idx, "next_retry_at"] = _iso(now)
+            revived += 1
+    if len(captions) or len(failures):
+        logger.info("channel_crawl: retry schedule migration: caption rechecks=%d last-chance failures=%d "
+                    "other failed rows=%d", len(captions), revived, len(failures) - revived)
+    return q
 
 
 def reconcile_queue_with_output_df(
@@ -703,6 +834,10 @@ def reconcile_queue_with_output_df(
         if replay_state == LIVE_SCHEDULED_STATUS and st in FAILED_STATUSES:
             q.at[idx, "status"] = "queued"
             q.at[idx, "done_at"] = ""
+            continue
+        # A missing caption track is waiting for its next check (or has its terminal
+        # reason). Older runs logged "already_existed" for it without checking again.
+        if replay_state == NO_AUTO_CAPTION_STATUS and st in {NO_AUTO_CAPTION_STATUS, "already_existed"}:
             continue
         # A live_scheduled output row is an observation, not a completed video.
         # Keep old queues recoverable too, unless the bounded replay window expired.
@@ -773,19 +908,50 @@ def expire_live_replay_rows(queue_df, wait_hours: float = 72, now: Optional[date
     return q
 
 
+def _retry_masks(q, max_retries: int, now: datetime):
+    """Return (retryable, due) masks for failed rows that still have an attempt left."""
+    captions = q["last_error"].map(_cell_text) == NO_AUTO_CAPTION_STATUS
+    retryable = ((q["status"].astype(str).str.strip() == "failed")
+                 & (q["terminal_reason"].map(_cell_text) == "")
+                 & (captions | (q["retry_count"].map(_cell_count) < max_retries)))
+    # A blank or unreadable time is due: a row must never wait forever.
+    due = q["next_retry_at"].map(lambda value: (_parse_iso_date(_cell_text(value)) or now) <= now).astype(bool)
+    return retryable, retryable & due
+
+
+def retry_schedule_counts(queue_df, max_retries: int, now: Optional[datetime] = None) -> Dict[str, int]:
+    """Count retries that are due and those whose time has not come."""
+    if queue_df is None or len(queue_df) == 0:
+        return {"due": 0, "waiting": 0}
+    q = queue_df.copy()
+    _ensure_retry_columns(q)
+    retryable, due = _retry_masks(q, max_retries, now or datetime.utcnow())
+    return {"due": int(due.sum()), "waiting": int((retryable & ~due).sum())}
+
+
 def select_process_candidates(
     queue_df, max_retries: int, live_retry_min_interval_min: float = 60,
-    now: Optional[datetime] = None,
+    now: Optional[datetime] = None, retry_cap: Optional[int] = None, only_video_id: str = "",
 ):
+    """Queued videos (oldest first), then at most `retry_cap` due retries (newest first).
+
+    `is_retry` marks the second group. `only_video_id` is an explicit request for one
+    video: it ignores the retry time and the cap, but never a terminal reason.
+    """
     if queue_df is None or len(queue_df) == 0:
         return queue_df
     q = queue_df.copy()
+    _ensure_retry_columns(q)
     q["status"] = q["status"].astype(str).str.strip()
     q["retry_count"] = q["retry_count"].fillna(0).astype(int)
-    cand = q[(q["status"] == "queued") | ((q["status"] == "failed") & (q["retry_count"] < max_retries))].copy()
+    now = now or datetime.utcnow()
+    retryable, due = _retry_masks(q, max_retries, now)
+    if only_video_id:
+        due = due | (retryable & (q["video_id"].astype(str).str.strip() == only_video_id))
+    q["is_retry"] = due
+    cand = q[(q["status"] == "queued") | due].copy()
     if len(cand) == 0:
         return cand
-    now = now or datetime.utcnow()
     min_interval = max(0.0, float(live_retry_min_interval_min)) * 60
     if min_interval:
         is_live_retry = cand["last_error"].astype(str).str.strip() == LIVE_SCHEDULED_STATUS
@@ -794,25 +960,37 @@ def select_process_candidates(
         cand = cand[~(is_live_retry & recent)]
     if len(cand) == 0:
         return cand
-    # deterministic order: oldest published first, then discovery time
+    # deterministic order by publication, then discovery time
     cand["_sort_pub"] = cand["published_at"].astype(str)
     cand["_sort_disc"] = cand["discovered_at"].astype(str)
     cand = cand.sort_values(by=["_sort_pub", "_sort_disc"]).drop(columns=["_sort_pub", "_sort_disc"])
-    return cand
+    retries = cand[cand["is_retry"]].iloc[::-1]
+    if retry_cap is not None and not only_video_id:
+        retries = retries.iloc[:max(0, int(retry_cap))]
+    fresh = cand[~cand["is_retry"]]
+    if len(retries) == 0 or len(fresh) == 0:
+        return fresh if len(retries) == 0 else retries
+    import pandas as pd
+    return pd.concat([fresh, retries])
 
 
-def apply_result_to_queue(queue_df, video_id: str, status: str, error_msg: Optional[str]):
+def apply_result_to_queue(queue_df, video_id: str, status: str, error_msg: Optional[str],
+                          now: Optional[datetime] = None):
     if queue_df is None or len(queue_df) == 0 or not video_id:
         return queue_df
     q = queue_df.copy()
+    _ensure_retry_columns(q)
     q["video_id"] = q["video_id"].astype(str).str.strip()
     idx_list = q.index[q["video_id"] == str(video_id).strip()].tolist()
     if not idx_list:
         return q
     idx = idx_list[-1]
-    now_iso = _now_iso()
+    now = now or datetime.utcnow()
+    now_iso = _iso(now)
     was_waiting_for_replay = str(q.at[idx, "last_error"] or "").strip() == LIVE_SCHEDULED_STATUS
     q.at[idx, "last_attempted_at"] = now_iso
+    q.at[idx, "next_retry_at"] = ""
+    q.at[idx, "terminal_reason"] = ""
 
     if status == LIVE_SCHEDULED_STATUS:
         q.at[idx, "status"] = "queued"
@@ -822,6 +1000,18 @@ def apply_result_to_queue(queue_df, video_id: str, status: str, error_msg: Optio
         q.at[idx, "status"] = "done"
         q.at[idx, "done_at"] = now_iso
         q.at[idx, "last_error"] = ""
+        if status == VIDEO_UNAVAILABLE_STATUS:
+            q.at[idx, "terminal_reason"] = permanent_failure_reason(error_msg) or VIDEO_UNAVAILABLE_STATUS
+    elif status == NO_AUTO_CAPTION_STATUS:
+        checks = _cell_count(q.at[idx, "caption_checks"]) + 1
+        q.at[idx, "status"] = "failed"
+        q.at[idx, "done_at"] = ""
+        q.at[idx, "last_error"] = NO_AUTO_CAPTION_STATUS
+        q.at[idx, "caption_checks"] = str(checks)
+        if checks > CAPTION_LATER_CHECKS:
+            q.at[idx, "terminal_reason"] = "no_auto_caption"
+        else:
+            q.at[idx, "next_retry_at"] = _iso(_caption_recheck_at(q.loc[idx], checks, now))
     else:
         if was_waiting_for_replay:
             q.at[idx, "status"] = "queued"
@@ -829,12 +1019,15 @@ def apply_result_to_queue(queue_df, video_id: str, status: str, error_msg: Optio
             q.at[idx, "last_error"] = LIVE_SCHEDULED_STATUS
             return q
         q.at[idx, "status"] = "failed"
-        try:
-            rc = int(q.at[idx, "retry_count"] or 0)
-        except Exception:
-            rc = 0
-        q.at[idx, "retry_count"] = rc + 1
+        failures = _cell_count(q.at[idx, "retry_count"]) + 1
+        q.at[idx, "retry_count"] = failures
         q.at[idx, "last_error"] = (error_msg or status or "failed")
+        limit = PAID_STAGE_MAX_FAILURES if status in PAID_STAGE_STATUSES else len(RETRY_DELAYS_HOURS) + 1
+        reason = permanent_failure_reason(error_msg) or ("retry_exhausted" if failures >= limit else "")
+        if reason:
+            q.at[idx, "terminal_reason"] = reason
+        else:
+            q.at[idx, "next_retry_at"] = _iso(now + _retry_delay(failures))
     return q
 
 
@@ -1141,6 +1334,16 @@ def inventory_cutoff_snapshot(base_path: str, config: dict) -> dict:
     }
 
 
+def _select_for_run(queue_df, max_retries: int, config: dict, discovery_report: Optional[Dict[str, Any]]):
+    """Select this run's candidates and report the retry backlog behind them."""
+    if discovery_report is not None:
+        discovery_report["retry_schedule"] = retry_schedule_counts(queue_df, max_retries)
+    return select_process_candidates(
+        queue_df, max_retries, config.get("LIVE_RETRY_MIN_INTERVAL_MIN", 60), None,
+        config.get("RETRY_MAX_PER_RUN", 10), str(config.get("VIDEO_ID_FILTER") or "").strip(),
+    )
+
+
 def build_queue_and_get_candidates(
     base_path: str,
     config: dict,
@@ -1204,6 +1407,7 @@ def build_queue_and_get_candidates(
             int(config.get("CRAWL_QUEUE_MAX_RETRIES", 3) or 3),
         )
         q = expire_live_replay_rows(q, config.get("LIVE_REPLAY_WAIT_HOURS", 72))
+        q = schedule_unspaced_retries(q, output_df, int(config.get("CRAWL_QUEUE_MAX_RETRIES", 3) or 3))
         if discovery_report is not None:
             _record_inventory_queue_scope(
                 discovery_report, q, int(config.get("CRAWL_QUEUE_MAX_RETRIES", 3) or 3), output_df
@@ -1212,10 +1416,7 @@ def build_queue_and_get_candidates(
             _sync_coverage_report(discovery_report)
             discovery_report["complete"] = False
         save_crawl_queue_df(base_path, q)
-        return q, select_process_candidates(
-            q, int(config.get("CRAWL_QUEUE_MAX_RETRIES", 3)),
-            config.get("LIVE_RETRY_MIN_INTERVAL_MIN", 60),
-        ), []
+        return q, _select_for_run(q, int(config.get("CRAWL_QUEUE_MAX_RETRIES", 3)), config, discovery_report), []
 
     logger.info("channel_crawl: loaded %d channels from channel_df.csv", len(channels))
     queue_df = load_crawl_queue_df(base_path)
@@ -1226,6 +1427,7 @@ def build_queue_and_get_candidates(
         queue_df, output_df, channel_requeue_unpublished, has_drive_canonical, max_retries
     )
     queue_df = expire_live_replay_rows(queue_df, config.get("LIVE_REPLAY_WAIT_HOURS", 72))
+    queue_df = schedule_unspaced_retries(queue_df, output_df, max_retries)
 
     backfill = bool(config.get("CHANNEL_BACKFILL") or False)
     start_date_s = (config.get("CHANNEL_START_DATE") or "").strip()
@@ -1743,9 +1945,7 @@ def build_queue_and_get_candidates(
             )
         discovery_report["discovery_complete"] = discovery_complete
 
-    candidates_df = select_process_candidates(
-        queue_df, max_retries, config.get("LIVE_RETRY_MIN_INTERVAL_MIN", 60)
-    )
+    candidates_df = _select_for_run(queue_df, max_retries, config, discovery_report)
     if discovery_report is not None:
         _sync_coverage_report(discovery_report)
         discovery_report["complete"] = bool(discovery_complete and coverage_ledger.is_complete())
@@ -1879,7 +2079,11 @@ def _record_inventory_queue_scope(
                 status = str(output_status_by_vid.get(video_id, "") or "").strip()
                 if not status:
                     status = "unresolved"
-            elif state == "failed" and _retry_count(row.get("retry_count")) >= max_retries:
+            elif state == "failed" and (
+                _cell_text(row.get("terminal_reason"))
+                or (_cell_text(row.get("last_error")) != NO_AUTO_CAPTION_STATUS
+                    and _retry_count(row.get("retry_count")) >= max_retries)
+            ):
                 status = "retry_exhausted"
             elif state in {
                 "success", "already_existed", "oversized_file", SHORTS_STATUS, "short",

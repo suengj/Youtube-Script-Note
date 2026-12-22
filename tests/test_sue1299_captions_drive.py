@@ -346,7 +346,9 @@ class Sue1299DriveSinkTests(unittest.TestCase):
     queue = pd.DataFrame([{"video_id": VIDEO_ID, "status": "queued", "retry_count": 0, "last_attempted_at": "", "done_at": "", "last_error": "", "published_at": "", "discovered_at": ""}])
     failed = channel_crawl.apply_result_to_queue(queue, VIDEO_ID, "SOURCE_UNAVAILABLE", "HTTP 429")
     self.assertEqual(failed.iloc[0]["status"], "failed")
-    self.assertEqual(len(channel_crawl.select_process_candidates(failed, max_retries=3)), 1)
+    self.assertEqual(len(channel_crawl.select_process_candidates(failed, max_retries=3)), 0)
+    due = channel_crawl._parse_iso_date(failed.iloc[0]["next_retry_at"])
+    self.assertEqual(len(channel_crawl.select_process_candidates(failed, max_retries=3, now=due)), 1)
 
   def test_retry_checks_persisted_summary_before_any_llm_stage(self):
     import pandas as pd

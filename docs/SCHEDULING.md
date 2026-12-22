@@ -250,6 +250,10 @@ flowchart TD
 
 ---
 
+재시도(SUE-2752): 새 영상과 수동 입력을 먼저 처리하고, 남는 시간에 재시도를 최신순으로 최대 `RETRY_MAX_PER_RUN`개 처리한다.
+실패는 6·24·72시간 뒤에, 자막 없음은 업로드 48~72시간 뒤와 그 24시간 뒤에 다시 확인한다. 끝난 사유는 `crawl_yt_list.csv`의 `terminal_reason`에 남는다.
+실행 결과는 `<DATA_ROOT>/run_records/last-run.json`에 기록된다(형식: `run_record.py`). `ok`만 전체 성공이며, 남은 영상이 있으면 `incomplete`이다.
+
 ## Appendix. cron
 
 launchd 대신 **cron**으로 주기 실행할 때 참고용입니다. **이미 launchd로 돌리고 있다면 cron은 쓰지 말고**, 위에서 안내한 대로 기존 cron 설정이 있으면 `crontab -e`로 제거하세요. 터미널에서 `crontab -e`로 편집합니다.

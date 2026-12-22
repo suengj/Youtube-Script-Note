@@ -60,6 +60,7 @@ from input_df_csv import read_input_df
 from scripts import import_manual_urls_from_sheet
 from filename_utils import fit_filename, parse_note_name, validate_llm_suffix
 import run_lock
+from run_record import RunRecord
 from job_workspace import VideoJobWorkspace, cleanup_stale_jobs
 from transcript_cache import (
     TranscriptCache,
@@ -82,7 +83,6 @@ from llm_responses import call_responses, ResponsesCallError
 from runtime_resources import device_compute_route, get_device_semaphore
 from p03_state_backup import backup_state
 from scripts.drive_yt_summary.manifest import build_inventory_record, reconcile_inventory_scope, utc_now_iso
-import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
@@ -108,7 +108,7 @@ def _record_jev_drive_upload(config: dict, receipt, name: str, summary: bytes) -
 
 
 def select_batch_manual_rows(data_root, manual_df, cutoff, max_rows, output_df, ledger,
-                             exclude_ids=None, return_processed=False):
+                             exclude_ids=None, return_processed=False, skipped=None):
     """Select manual rows only when every processed-ID source is readable."""
     try:
         processed = processed_video_registry.processed_id_union(
@@ -119,7 +119,7 @@ def select_batch_manual_rows(data_root, manual_df, cutoff, max_rows, output_df, 
         return ([], None) if return_processed else []
     processed |= set(exclude_ids or ())
     rows, _ = manual_video_input.select_manual_input_rows(
-        manual_df, cutoff, max_rows, exclude_ids=processed)
+        manual_df, cutoff, max_rows, exclude_ids=processed, skipped=skipped)
     return (rows, processed) if return_processed else rows
 
 
@@ -607,7 +607,8 @@ def load_config(*, require_credentials: bool = True, prepare_paths: bool = True)
             'CHANNEL_START_DATE': '',
             'CHANNEL_END_DATE': '',
             'FILTERING_SHORTS_MINUTES': 3,
-            'CRAWL_QUEUE_MAX_RETRIES': 3,
+            'CRAWL_QUEUE_MAX_RETRIES': 4,
+            'MANUAL_MAX_RETRIES': 2,
             'LIVE_REPLAY_WAIT_HOURS': 72,
             'LIVE_RETRY_MIN_INTERVAL_MIN': 60,
             'YOUTUBE_AUTO_SCRIPT': True,
@@ -1352,6 +1353,8 @@ def process_single_video(
                 logger.info(f"[STEP 2/5] Retrying prior failed video (status: {latest_status})")
             elif latest_status == "already_existed" and (prior['status'] == 'download_failed').any():
                 logger.info("[STEP 2/5] Retrying video previously skipped after download_failed")
+            elif config.get("caption_recheck") and latest_status in ("NO_AUTO_CAPTION", "already_existed"):
+                logger.info("[STEP 2/5] Checking again for a caption track that was missing earlier")
             elif _is_terminal_video_status(latest_status, manual_retry_no_auto_caption=bool(config.get("manual_retry_no_auto_caption"))) or latest_status in (
                 "already_existed", "unknown"
             ):
@@ -1444,7 +1447,8 @@ def process_single_video(
                     return _vr("live_scheduled", download_result[2], None, stage="download")
                 if len(download_result) >= 7 and download_result[0] == "__VIDEO_UNAVAILABLE__":
                     logger.info("[STEP 1/5] Skipped (video unavailable or private): %s", v_url)
-                    return _vr("video_unavailable", download_result[2], None, stage="download")
+                    refusal = re.sub(r"[\r\n\t]+", " ", stt.get_last_ytdlp_failure_reason())[:240]
+                    return _vr("video_unavailable", download_result[2], refusal or None, stage="download")
                 if len(download_result) >= 7 and download_result[0] == "__SKIP_AUTO_SUBS_ONLY__":
                     logger.info("[STEP 1/5] Skipped (auto_subs_only channel, no subs): %s", v_url)
                     return _vr("skipped_auto_subs_only", download_result[2], None, stage="download")
@@ -2050,7 +2054,8 @@ def process_videos(config: dict):
     # Load configuration
     base_path = config['BASE_PATH']
     data_root = config['DATA_ROOT']
-    run_id = datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:8]
+    run_record = config.get("_RUN_RECORD") or RunRecord()
+    run_id = run_record.run_id
     inventory_coverage_ledger = channel_crawl.BatchCoverageLedger()
     run_started_at = utc_now_iso()
     api_backend = os.getenv(
@@ -2130,6 +2135,9 @@ def process_videos(config: dict):
             _mark_inventory_incomplete("inventory_start_write_failed")
 
     def _finish_manifest_inventory(*, completed, counts, discovery_report):
+        run_record.warn(*(inventory_incomplete_reasons - {"run_budget_reached"}))
+        if not discovery_report.get("discovery_complete", discovery_report.get("complete")):
+            run_record.warn("channel_discovery_incomplete")
         coverage_ledger = (discovery_report or {}).get("coverage_ledger")
         if isinstance(coverage_ledger, channel_crawl.BatchCoverageLedger):
             coverage_ledger.classify_pending_as_unresolved()
@@ -2239,7 +2247,9 @@ def process_videos(config: dict):
                 _mark_inventory_incomplete("sheet_import_credentials_unavailable")
             else:
                 try:
-                    import_manual_urls_from_sheet.import_from_sheet(data_root, since=since)
+                    imported = import_manual_urls_from_sheet.import_from_sheet(data_root, since=since) or {}
+                    run_record.manual_rows("sheet", imported.get("skipped") or {})
+                    run_record.left_over("sheet_import_cap", imported.get("deferred") or 0)
                 except Exception as exc:
                     logger.warning("Manual Google Sheet import failed; continuing batch: %s: %s", type(exc).__name__, exc)
                     _mark_inventory_incomplete("sheet_import_failed")
@@ -2287,7 +2297,9 @@ def process_videos(config: dict):
     # Initialize clients
     openai_client, xai_client, main_llm = initialize_clients(config)
     
+    run_record.stage("discovery")
     url_list = []
+    retry_urls = set()  # spaced retries and caption rechecks; processed after everything else
     meta_for_channel_crawl = []
     url_from_input_set = set()
     direct_input_set = set()  # every URL read from input_df.csv (even if also in a channel)
@@ -2338,6 +2350,8 @@ def process_videos(config: dict):
                         )
             if candidate_df is not None and len(candidate_df) > 0:
                 url_list = candidate_df["url"].astype(str).tolist()
+                if "is_retry" in candidate_df.columns:
+                    retry_urls = set(candidate_df.loc[candidate_df["is_retry"].astype(bool), "url"].astype(str))
                 meta_for_channel_crawl = []
                 url_from_input_set = set()
                 for _, r in candidate_df.iterrows():
@@ -2350,6 +2364,7 @@ def process_videos(config: dict):
                         "default_audio_lang": str(r.get("default_audio_lang", "")),
                         "auto_subs_only": bool((str(r.get("auto_sub_only", "")).strip())),
                         "obsidian_mirror": channel_crawl.is_obsidian_on(r.get("obsidian")),
+                        "caption_recheck": str(r.get("last_error", "")).strip() == channel_crawl.NO_AUTO_CAPTION_STATUS,
                     })
             else:
                 url_list = []
@@ -2363,6 +2378,7 @@ def process_videos(config: dict):
                 counts=inventory_counts,
                 discovery_report=inventory_discovery,
             )
+            run_record.fail(error_msg)
             return
         except Exception as e:
             state_name = getattr(e, "state_name", "channel_discovery")
@@ -2376,6 +2392,7 @@ def process_videos(config: dict):
                 counts=inventory_counts,
                 discovery_report=inventory_discovery,
             )
+            run_record.fail(f"{reason}: {type(e).__name__}: {e}")
             return
         logger.info(f"Channel crawl: queue selection completed. {len(url_list)} candidate videos")
         if url_list:
@@ -2481,10 +2498,14 @@ def process_videos(config: dict):
     manual_ledger = manual_video_input.skip_historical_processing(
         manual_ledger, manual_df, cutoff)
     terminal_manual_ids = manual_video_input.terminal_manual_ids(
-        manual_ledger, int(config.get("CRAWL_QUEUE_MAX_RETRIES", 3) or 3))
+        manual_ledger, int(config.get("MANUAL_MAX_RETRIES", config.get("CRAWL_QUEUE_MAX_RETRIES", 3)) or 3))
+    skipped_manual = manual_video_input.SkippedRows("input_df")
     manual_rows, processed_video_ids = select_batch_manual_rows(
         data_root, manual_df, cutoff, manual_max, output_df, manual_ledger,
-        exclude_ids=terminal_manual_ids, return_processed=True)
+        exclude_ids=terminal_manual_ids, return_processed=True, skipped=skipped_manual)
+    skipped_manual.log_summary()
+    run_record.manual_rows("input_df", skipped_manual.counts)
+    run_record.left_over("manual_run_cap", skipped_manual.counts.get("over_run_cap", 0))
     if processed_video_ids is None:
         # The admission scope is unknown. Preserve the failure in inventory
         # coverage instead of turning an unreadable source set into an empty set.
@@ -2507,7 +2528,7 @@ def process_videos(config: dict):
             )
             manual_rows = []
             _mark_inventory_incomplete("manual_historical_state_persist_failed")
-    max_manual_retries = int(config.get("CRAWL_QUEUE_MAX_RETRIES", 3) or 3)
+    max_manual_retries = int(config.get("MANUAL_MAX_RETRIES", config.get("CRAWL_QUEUE_MAX_RETRIES", 3)) or 3)
     manual_duration_map = {}
     manual_video_channel_ids = {}
     manual_channel_auto_sub_only = {}
@@ -2556,6 +2577,9 @@ def process_videos(config: dict):
         url_from_input_set = set(direct_input_set)
         logger.info("Added %d canonical manual video URL(s) by video ID", len(manual_urls))
 
+    # New channel videos, then manual requests, then retries.
+    url_list = [u for u in url_list if u not in retry_urls] + [u for u in url_list if u in retry_urls]
+
     # Declare the whole discovered/manual pending scope before VIDEO_ID_FILTER or
     # MAX_VIDEOS can defer some work. Deferred items stay unresolved at finalization.
     declared_batch_ids = set()
@@ -2583,9 +2607,17 @@ def process_videos(config: dict):
         url_list = [u for u in url_list if stt.extract_youtube_id(u) == wanted_video_id]
         if not url_list:
             raise VideoNotQueuedError(f"Requested --video-id {wanted_video_id} is not queued")
+    run_record.admit(url_list, retry_urls)
+    retry_schedule = inventory_discovery.get("retry_schedule") or {}
+    run_record.waiting(retry_schedule.get("waiting", 0))
+    if not wanted_video_id:
+        run_record.left_over("retry_run_cap", max(0, retry_schedule.get("due", 0) - len(retry_urls)))
+    run_record.skipped(channel_crawl.SHORTS_STATUS, shorts_recorded_count)
     max_videos = config.get("MAX_VIDEOS")
     if max_videos is not None:
+        run_record.left_over_urls(url_list[int(max_videos):], "max_videos")
         url_list = url_list[:int(max_videos)]
+    run_record.stage("videos" if url_list else "finish")
     if not url_list:
         logger.info("No videos to process. All videos have been processed.")
         _writeback_manual_sheet()
@@ -2618,6 +2650,7 @@ def process_videos(config: dict):
     url_to_usage_channel = {}
     url_to_channel_id = {}
     url_to_obsidian_mirror = {}
+    caption_recheck_urls = {m["url"] for m in meta_for_channel_crawl if m.get("caption_recheck")}
     if config.get('CHANNEL_CRAWL') and meta_for_channel_crawl:
         url_to_obsidian_mirror = {
             str(m.get("url", "")): bool(m.get("obsidian_mirror", False))
@@ -2715,6 +2748,7 @@ def process_videos(config: dict):
 
     def _video_config_for_url(v_url: str) -> dict:
         video_config = _copy_video_config(config)
+        video_config["caption_recheck"] = v_url in caption_recheck_urls
         # Channel-crawl videos mirror only when channel_df marks the channel `recording`
         # (unknown channel => off). Direct input_df.csv URLs are specific videos the owner
         # asked for, so they always mirror to Obsidian (Drive is written for every video).
@@ -2769,6 +2803,7 @@ def process_videos(config: dict):
         output_df = state_writer.get_output_df()
         crawl_queue_df = state_writer.get_crawl_queue_df()
         _record_inventory_result(result)
+        run_record.handled(v_url, result.video_id, result.status)
         if result.video_id in {vid for vid, _, _ in manual_urls}:
             ledger_status = ""
             ledger_drive_state = ""
@@ -2884,13 +2919,29 @@ def process_videos(config: dict):
         if not budget_stopped and cooldown >= _remaining_run_budget():
             budget_stopped = True
             inventory_incomplete_reasons.add("run_budget_reached")
+            run_record.stopped("run_budget")
             logger.info("budget reached: processed %d, remaining %d", picked_videos, remaining)
         return budget_stopped
+
+    retry_reserve_seconds = float(config.get("RETRY_BUDGET_RESERVE_MIN", 10)) * 60
+
+    def _retries_deferred(position: int) -> bool:
+        """Retries come last: leave them for the next run when time is short or YouTube keeps refusing."""
+        if position >= len(url_list) or url_list[position] not in retry_urls:
+            return False
+        reason = ("consecutive_failures" if consecutive_failures >= max_consecutive_failures
+                  else "retry_time_reserve" if _remaining_run_budget() < retry_reserve_seconds else "")
+        if reason:
+            logger.info("Retries deferred to a later run (%s): remaining %d", reason, len(url_list) - position)
+            run_record.stopped(reason)
+        return bool(reason)
 
     with tqdm(total=len(url_list), desc="Processing videos", unit="video", **tqdm_kw) as pbar:
         if video_workers <= 1:
             next_pos = 0
             while next_pos < len(url_list):
+                if _retries_deferred(next_pos):
+                    break
                 if consecutive_failures >= max_consecutive_failures:
                     download_limiter.set_extended_block(extended_duration * failure_multiplier)
                     consecutive_failures = 0
@@ -2909,12 +2960,14 @@ def process_videos(config: dict):
                     source_queue="crawl" if config.get('CHANNEL_CRAWL') else "input",
                 ):
                     logger.info("Skipping URL (active claim): %s vid=%s", v_url, claim_vid)
+                    run_record.left_over_urls([v_url], "claim_held")
                     pbar.update(1)
                     continue
                 result = _worker_run(0, v_url, video_config, claim_vid)
                 _finalize_result(result, v_url, claim_vid, i, pbar)
                 if api_storage_failure:
                     logger.error("Pausing batch after persistent Drive API failure; local staged result was retained")
+                    run_record.stopped("drive_storage_failure")
                     break
         else:
             from concurrent.futures import wait, FIRST_COMPLETED
@@ -2923,12 +2976,14 @@ def process_videos(config: dict):
                 in_flight = {}
                 submitted = 0
                 completed = 0
+                retries_deferred = False
                 while completed < len(url_list):
+                    retries_deferred = retries_deferred or _retries_deferred(picked_videos)
                     if consecutive_failures >= max_consecutive_failures:
                         download_limiter.set_extended_block(extended_duration * failure_multiplier)
                         consecutive_failures = 0
                     while (submitted < len(url_list) and len(in_flight) < video_workers
-                           and not api_storage_failure and not budget_stopped):
+                           and not api_storage_failure and not budget_stopped and not retries_deferred):
                         if _stop_for_run_budget(len(url_list) - picked_videos):
                             break
                         try:
@@ -2946,6 +3001,7 @@ def process_videos(config: dict):
                             source_queue="crawl" if config.get('CHANNEL_CRAWL') else "input",
                         ):
                             logger.info("Skipping URL (active claim): %s vid=%s", v_url, claim_vid)
+                            run_record.left_over_urls([v_url], "claim_held")
                             pbar.update(1)
                             completed += 1
                             continue
@@ -2963,6 +3019,9 @@ def process_videos(config: dict):
                         completed += 1
     if tqdm_file is not None:
         tqdm_file.close()
+    if api_storage_failure:
+        run_record.stopped("drive_storage_failure")
+    run_record.stage("after_videos")
     
     # Summary with detailed statistics
     logger.info("=" * 60)
@@ -3151,6 +3210,7 @@ def main(argv=None):
         parser.error("--video-id must be an 11-character YouTube ID")
     start_time = time.time()
     lock_handle = None
+    run_record = RunRecord(os.getenv("DATA_ROOT"))
     
     try:
         config = load_config()
@@ -3172,9 +3232,12 @@ def main(argv=None):
             run_source,
             bool(config.get("CHANNEL_CRAWL")),
         )
+        run_record = config["_RUN_RECORD"] = RunRecord(config.get("DATA_ROOT"))
         if not acquired:
             logger.error(lock_message)
+            run_record.skip("another batch holds the run lock")
             return
+        run_record.start()
         logger.info("Run lock acquired (source=%s, channel_crawl=%s)", run_source, bool(config.get("CHANNEL_CRAWL")))
         
         scheduled_env = bool(os.environ.get("LAUNCHD_SCHEDULED") or os.environ.get("CRON_SCHEDULED") or os.environ.get("SYSTEMD_SCHEDULED"))
@@ -3182,6 +3245,7 @@ def main(argv=None):
         # 스케줄로 실행된 경우: CHANNEL_CRAWL=false면 실행하지 않고 종료 (input_df 모드는 수동 실행만)
         if scheduled_env and not config.get("CHANNEL_CRAWL"):
             logger.info("CHANNEL_CRAWL=false and launched by schedule; skipping run. Use manual run for input_df mode.")
+            run_record.skip("CHANNEL_CRAWL is off for scheduled runs")
             return
         
         # 수동 실행인데 launchd가 로드돼 있으면 경고 후 종료 (이중 프로세스 방지; 수동 실행은 launchd unload 후에만)
@@ -3199,6 +3263,7 @@ def main(argv=None):
                         "launchd job 'com.user.p03-speech2text' is loaded. Exiting to avoid two processes. "
                         "To run main.py manually (input_df or channel crawl), unload launchd first (see docs/SCHEDULING.md)."
                     )
+                    run_record.skip("launchd job is loaded")
                     sys.exit(0)
             except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
                 pass
@@ -3220,6 +3285,7 @@ def main(argv=None):
             except Exception as exc:
                 logger.warning("P03_STATE_BACKUP_FAILED: %s: %s", type(exc).__name__, exc)
         
+        run_record.finish()
         elapsed_time = time.time() - start_time
         logger.info("=" * 60)
         logger.info("Application completed successfully")
@@ -3228,6 +3294,7 @@ def main(argv=None):
         logger.info("=" * 60)
         
     except KeyboardInterrupt:
+        run_record.fail("interrupted")
         elapsed_time = time.time() - start_time
         logger.warning("")
         logger.warning("=" * 60)
@@ -3238,6 +3305,7 @@ def main(argv=None):
         sys.exit(1)
         
     except FileNotFoundError as e:
+        run_record.fail(f"{type(e).__name__}: {e}")
         logger.error("")
         logger.error("=" * 60)
         logger.error("[FATAL ERROR] FileNotFoundError")
@@ -3247,11 +3315,13 @@ def main(argv=None):
         sys.exit(1)
         
     except VideoNotQueuedError as e:
+        run_record.fail(f"VIDEO_NOT_QUEUED: {e}")
         logger.error("VIDEO_NOT_QUEUED %s: %s", args.video_id or "unknown", e)
         print(f"VIDEO_NOT_QUEUED {args.video_id or 'unknown'}: already done or unknown", file=sys.stderr, flush=True)
         sys.exit(2)
 
     except ValueError as e:
+        run_record.fail(f"{type(e).__name__}: {e}")
         logger.error("")
         logger.error("=" * 60)
         logger.error("[FATAL ERROR] ValueError - Configuration Error")
@@ -3263,6 +3333,7 @@ def main(argv=None):
     except Exception as e:
         elapsed_time = time.time() - start_time
         error_type = type(e).__name__
+        run_record.fail(f"{error_type}: {e}")
         logger.error("")
         logger.error("=" * 60)
         logger.error(f"[FATAL ERROR] {error_type}")
@@ -3275,6 +3346,7 @@ def main(argv=None):
         logger.error("Please check the logs for detailed error information.")
         sys.exit(1)
     finally:
+        run_record.close()
         if lock_handle is not None:
             try:
                 lock_handle.release()

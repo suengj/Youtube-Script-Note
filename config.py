@@ -65,8 +65,15 @@ CHANNEL_BATCH_INTERVAL_HOURS = 12
 # ---- 채널 크롤 추가 옵션
 # FILTERING_SHORTS_MINUTES: 이 값(분) 이하 영상은 Shorts로 간주하여 channel_crawl 후보에서 제외
 FILTERING_SHORTS_MINUTES = 3
-# CRAWL_QUEUE_MAX_RETRIES: crawl_yt_list.csv에서 failed 자동 재시도 최대 횟수
-CRAWL_QUEUE_MAX_RETRIES = 2
+# CRAWL_QUEUE_MAX_RETRIES: crawl_yt_list.csv 영상의 최대 실패 횟수. 실패 후 6시간, 24시간, 72시간 뒤에
+# 다시 시도하고 4번째 실패에서 종료 (간격은 channel_crawl.RETRY_DELAYS_HOURS)
+CRAWL_QUEUE_MAX_RETRIES = 4
+# RETRY_MAX_PER_RUN: 한 실행에서 새 영상과 수동 입력 뒤에 처리하는 재시도(자막 재확인 포함) 최대 개수
+RETRY_MAX_PER_RUN = 10
+# RETRY_BUDGET_RESERVE_MIN: 실행 예산이 이 시간(분)보다 적게 남으면 재시도를 시작하지 않음
+RETRY_BUDGET_RESERVE_MIN = 10
+# MANUAL_MAX_RETRIES: 수동 입력 영상의 최대 시도 횟수
+MANUAL_MAX_RETRIES = 2
 
 # ---- Nano preprocess (Phase 1c) ----
 # Retention = fraction of original length to keep after minimization (min%, max%).
@@ -233,6 +240,9 @@ def get_config_dict():
         "CHANNEL_BATCH_INTERVAL_HOURS": CHANNEL_BATCH_INTERVAL_HOURS,
         "FILTERING_SHORTS_MINUTES": FILTERING_SHORTS_MINUTES,
         "CRAWL_QUEUE_MAX_RETRIES": CRAWL_QUEUE_MAX_RETRIES,
+        "RETRY_MAX_PER_RUN": RETRY_MAX_PER_RUN,
+        "RETRY_BUDGET_RESERVE_MIN": RETRY_BUDGET_RESERVE_MIN,
+        "MANUAL_MAX_RETRIES": MANUAL_MAX_RETRIES,
         "YT_DOWNLOAD_IF_SUBS_Y": YT_DOWNLOAD_IF_SUBS_Y,
         "YOUTUBE_AUTO_SCRIPT": YOUTUBE_AUTO_SCRIPT,
         "YOUTUBE_SUBS_LANGS": YOUTUBE_SUBS_LANGS,
