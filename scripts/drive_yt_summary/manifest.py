@@ -67,6 +67,15 @@ def restore_missing_manifest_fields(doc: dict, prior_docs) -> tuple[dict, bool]:
             if str(item.get(key) or "").strip()
         }
 
+    positions = {}  # identity -> positions of the items that carry it; a scan per item took a minute at 6,000 items
+
+    def index(position):
+        for token in tokens(restored_items[position]):
+            positions.setdefault(token, set()).add(position)
+
+    for position in range(len(restored_items)):
+        index(position)
+
     for prior in prior_docs:
         for key, value in prior.items():
             if key == "items":
@@ -79,13 +88,16 @@ def restore_missing_manifest_fields(doc: dict, prior_docs) -> tuple[dict, bool]:
 
         for item in prior.get("items", []):
             item_tokens = tokens(item)
-            matches = [current for current in restored_items
-                       if item_tokens and item_tokens & tokens(current)]
+            matches = set().union(*(positions.get(token, ()) for token in item_tokens))
             if not matches and item_tokens:
                 restored_items.append(copy.deepcopy(item))
+                index(len(restored_items) - 1)
                 changed = True
             elif len(matches) == 1:
-                changed = merge_missing(matches[0], item) or changed
+                position = matches.pop()
+                if merge_missing(restored_items[position], item):
+                    index(position)
+                    changed = True
             elif len(matches) > 1:
                 raise ValueError("cannot safely restore fields for an ambiguous manifest item")
     return restored, changed
