@@ -60,11 +60,8 @@ def _manifest_item_tokens(item):
 
 
 def _manifest_retains_items(before_doc, after_doc):
-    after_tokens = [_manifest_item_tokens(item) for item in after_doc.get("items", [])]
-    return all(
-        any(_manifest_item_tokens(item) & tokens for tokens in after_tokens)
-        for item in before_doc.get("items", [])
-    )
+    after_tokens = set().union(*(_manifest_item_tokens(item) for item in after_doc.get("items", [])))
+    return all(_manifest_item_tokens(item) & after_tokens for item in before_doc.get("items", []))
 
 
 @contextmanager
